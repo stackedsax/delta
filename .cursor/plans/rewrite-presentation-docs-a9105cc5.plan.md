@@ -1,4 +1,9 @@
-<!-- a9105cc5-db15-4d70-a960-0639691f408f 3b1eb14a-7ced-453d-bfba-82e55f87c722 -->
+---
+name: Rewrite Presentation Documents with Correct Architectural Framing
+overview: ""
+todos: []
+---
+
 # Rewrite Presentation Documents with Correct Architectural Framing
 
 ## Core Changes

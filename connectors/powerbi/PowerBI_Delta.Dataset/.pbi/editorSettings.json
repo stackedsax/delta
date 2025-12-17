@@ -1,4 +1,7 @@
 {
   "version": "1.0",
-  "parallelQueryLoading": true
+  "parallelQueryLoading": true,
+  "rust-analyzer.linkedProjects": [
+    "./oxidizedKernel/delta-kernel-rs/Cargo.toml"
+  ]
 }

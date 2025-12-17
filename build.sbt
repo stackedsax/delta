@@ -614,6 +614,10 @@ lazy val oxidizedKernel = (project in file("oxidizedKernel"))
         .exclude("com.fasterxml.jackson.core", "jackson-core")
         .exclude("com.fasterxml.jackson.core", "jackson-annotations"),
 
+      // Protobuf for plan serialization from Rust kernel
+      // Note: Using 4.x for compatibility with newer protoc versions
+      "com.google.protobuf" % "protobuf-java" % "4.29.3",
+
       "org.scalatest" %% "scalatest" % scalaTestVersion % "test",
       "junit" % "junit" % "4.13.2" % "test",
       "commons-io" % "commons-io" % "2.8.0" % "test",
