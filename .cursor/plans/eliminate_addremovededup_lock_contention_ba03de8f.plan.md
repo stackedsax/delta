@@ -49,23 +49,27 @@ todos:
 
 Current architecture has **double locking** on every batch:
 
-```
+```javascript
 Per-batch execution path:
-  1. Lock outer Arc<Mutex<FilterKdfState>>     ← LOCK #1
-  2. Lock inner Arc<Mutex<HashSet>>            ← LOCK #2  
-  3. Access HashSet
-  4. Unlock inner
-  5. Unlock outer
+    1. Lock outer Arc<Mutex<FilterKdfState>>     ← LOCK #1
+    2. Lock inner Arc<Mutex<HashSet>>            ← LOCK #2  
+    3. Access HashSet
+    4. Unlock inner
+    5. Unlock outer
 ```
+
+
 
 ## Solution: Stream-Owned State
 
 Each stream **owns** its state during execution. Zero locking on the hot path. States collected via channel and merged after execution.
 
-```
+```javascript
 Per-batch execution path:
-  1. state.apply() directly on owned HashSet   ← ZERO LOCKS!
+    1. state.apply() directly on owned HashSet   ← ZERO LOCKS!
 ```
+
+
 
 ## Key Design Principles
 
@@ -127,6 +131,8 @@ impl AddRemoveDedupState {
 }
 ```
 
+
+
 ### 2. Default for FilterKdfState
 
 **File**: `kernel/src/plans/kdf_state/filter/mod.rs`
@@ -138,6 +144,8 @@ impl Default for FilterKdfState {
     }
 }
 ```
+
+
 
 ### 3. Generic StateCollector<S> - Reused by All KDFs
 
@@ -205,6 +213,8 @@ impl<S: Send + 'static> Default for StateCollector<S> {
 }
 ```
 
+
+
 ### 4. Generic OwnedState<S> - Auto-Deposit on Drop
 
 **File**: `kernel/src/plans/kdf_state/owned.rs` (new file)
@@ -252,6 +262,8 @@ pub type OwnedFilterState = OwnedState<FilterKdfState>;
 pub type OwnedConsumerState = OwnedState<ConsumerKdfState>;
 ```
 
+
+
 ### 4b. OwnedFilterState Extensions
 
 ```rust
@@ -269,6 +281,8 @@ impl OwnedState<FilterKdfState> {
 }
 ```
 
+
+
 ### 4c. OwnedConsumerState Extensions
 
 ```rust
@@ -282,6 +296,8 @@ impl OwnedState<ConsumerKdfState> {
     }
 }
 ```
+
+
 
 ### 5. FilterByKDF - Clean Public API
 
@@ -379,6 +395,8 @@ impl FilterByKDF {
 }
 ```
 
+
+
 ### 5b. ConsumeByKDF - Same Pattern
 
 **File**: `kernel/src/plans/nodes.rs`
@@ -459,6 +477,8 @@ impl ConsumeByKDF {
 }
 ```
 
+
+
 ### 6. KdfFilterExec - Use OwnedFilterState
 
 **File**: `kernel-datafusion/src/exec/kdf_filter.rs`
@@ -535,6 +555,8 @@ impl Stream for KdfFilterStream {
 }
 ```
 
+
+
 ### 6b. ConsumeKdfExec - Same Pattern
 
 **File**: `kernel-datafusion/src/exec/kdf_consume.rs`
@@ -606,6 +628,8 @@ impl Stream for ConsumeKdfStream {
 }
 ```
 
+
+
 ### 7. ExecutionStatus - Simple C-Style Enum
 
 **File**: `kernel/src/plans/state_machines.rs`
@@ -643,6 +667,8 @@ impl ExecutionStatus {
 }
 ```
 
+
+
 ### 7b. Engine Converts Errors to ExecutionStatus
 
 ```rust
@@ -666,6 +692,8 @@ fn is_file_not_found(e: &DataFusionError) -> bool {
     matches!(e, DataFusionError::ObjectStore(object_store::Error::NotFound { .. }))
 }
 ```
+
+
 
 ### 8. Simplified advance() Signature
 
@@ -739,6 +767,8 @@ impl SnapshotStateMachine {
 }
 ```
 
+
+
 ### 9. ScanBuildState - Hold FilterByKDF Directly
 
 **File**: `kernel/src/plans/state_machines.rs`
@@ -792,7 +822,7 @@ fn create_checkpoint_plan(&self) -> DeltaResult<CheckpointPlan> {
 
 ### Single Partition (Sequential Dedup)
 
-```
+```javascript
 State Machine                    Engine
      │                              │
      │  get_plan()                  │
@@ -823,9 +853,11 @@ State Machine                    Engine
      │                              │
 ```
 
+
+
 ### Multi-Partition (Parallel Dedup)
 
-```
+```javascript
 State Machine                    Engine
      │                              │
      │  get_plan()                  │
@@ -858,23 +890,7 @@ State Machine                    Engine
 
 ## Performance Summary
 
-| Operation | Before (double lock) | After (stream-owned) |
-
-|-----------|---------------------|----------------------|
-
-| Per-batch apply | 2 mutex locks | **0 locks** |
-
-| State creation | 1 Arc clone | Factory call + Arc clone |
-
-| State deposit | N/A | Channel send (on Drop) |
-
-| State extraction | Lock + plan walk + clone | Channel drain + verify |
-
-| advance() call | DeltaResult + plan + tree walk | `ExecutionStatus` (3 variants) |
-
-**Hot path**: 2 locks → 0 locks per batch
-
----
+| Operation | Before (double lock) | After (stream-owned) ||-----------|---------------------|----------------------|| Per-batch apply | 2 mutex locks | **0 locks** || State creation | 1 Arc clone | Factory call + Arc clone || State deposit | N/A | Channel send (on Drop) || State extraction | Lock + plan walk + clone | Channel drain + verify || advance() call | DeltaResult + plan + tree walk | `ExecutionStatus` (3 variants) |**Hot path**: 2 locks → 0 locks per batch---
 
 ## What Gets Deleted
 
@@ -892,7 +908,7 @@ State Machine                    Engine
 
 Both Filter and Consumer KDFs use the same generic infrastructure:
 
-```
+```javascript
                     StateCollector<S>
                           │
             ┌─────────────┴─────────────┐
@@ -905,11 +921,7 @@ Both Filter and Consumer KDFs use the same generic infrastructure:
       (OwnedFilterState)            (OwnedConsumerState)
 ```
 
-**Shared code**: `StateCollector<S>`, `OwnedState<S>`, channel mechanics, verification logic
-
-**Type-specific**: State factories, apply() methods, merge logic
-
----
+**Shared code**: `StateCollector<S>`, `OwnedState<S>`, channel mechanics, verification logic**Type-specific**: State factories, apply() methods, merge logic---
 
 ## Future: Parallel Dedup Support
 
@@ -919,6 +931,3 @@ This design is **multi-partition ready**:
 2. **N fresh HashSets** → each partition accumulates independently
 3. **N deposits** → all sent to shared channel via Arc
 4. **Verification** → created == deposited
-5. **Merge** → union of disjoint HashSets (hash partitioning guarantees no overlap)
-
-No API changes needed - same `create_owned_state()` / `take_all()` works for 1 or N partitions.
