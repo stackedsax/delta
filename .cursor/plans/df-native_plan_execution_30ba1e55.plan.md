@@ -4,36 +4,36 @@ overview: Implement a DataFusion-backed async execution path that compiles `Decl
 todos:
   - id: df_feature_gate
     content: Add feature-gated DataFusion dependency and `plans/df_executor` module scaffold, ensuring sync builds are unaffected.
-    status: pending
+    status: completed
   - id: add_async_driver
     content: Implement `ResultsStreamDriver` (or `results_stream`) returning `Stream<Item=DeltaResult<FilteredEngineData>>`, mirroring Results/Drop sink semantics.
-    status: pending
+    status: completed
     dependencies:
       - df_feature_gate
   - id: df_executor_api
     content: Implement `DataFusionPlanExecutor::execute_to_stream(plan) -> SendableRecordBatchStream` including Session/TaskContext management.
-    status: pending
+    status: completed
     dependencies:
       - df_feature_gate
   - id: expr_lowering
     content: Implement kernel expression/predicate -> DataFusion `Expr` translation, including lowering `Opaque` ops as DF function calls by name.
-    status: pending
+    status: completed
     dependencies:
       - df_executor_api
   - id: native_scan_lowering
     content: Lower `ScanNode` to native DF Parquet/NDJSON scans with object_store path handling and schema alignment.
-    status: pending
+    status: completed
     dependencies:
       - df_executor_api
   - id: native_filter_project
     content: Lower `FilterByExpression` to `FilterExec` and `SelectNode` to `ProjectionExec` using the expr lowering.
-    status: pending
+    status: completed
     dependencies:
       - expr_lowering
       - native_scan_lowering
   - id: kdf_exec_nodes
     content: Implement `KdfFilterExec` and `ConsumeKdfExec` with per-KDF partitioning policy (mutating single-partition vs parallel-safe).
-    status: pending
+    status: in_progress
     dependencies:
       - df_executor_api
       - native_filter_project
