@@ -1,15 +1,17 @@
 package io.delta.read
 
-import io.delta.kernel.defaults.internal.json.JsonUtils
-import org.apache.spark.sql.types.{StructType => SparkStructType}
+import io.delta.kernel.engine.{Engine => KernelEngine}
 import org.apache.spark.sql.connector.read.{Batch, InputPartition, PartitionReaderFactory, Scan => SparkScan}
 import org.apache.spark.sql.types.StructType
-import kernel.oxidized_java.{DefaultPlanExecutor, Scan => OxidizedScan, Snapshot => OxidizedSnapshot}
+import org.apache.spark.sql.types.{StructType => SparkStructType}
+import kernel.oxidized_java.{RustScanFileRow, Scan => OxidizedScan, ScanFile => OxidizedScanFile, Snapshot => OxidizedSnapshot}
+
+import java.util.Optional
 
 class DeltaScan(
     val scan: OxidizedScan,
     snapshot: OxidizedSnapshot,
-    executor: DefaultPlanExecutor,
+    tableEngine: KernelEngine,
     sparkReadSchema: SparkStructType)
     extends SparkScan
     with Batch {
@@ -33,51 +35,29 @@ class DeltaScan(
 
   /** Get the Kernel ScanFiles ColumnarBatchIter and convert to [[DeltaInputPartition]] array. */
   private lazy val planPartitions: Array[InputPartition] = {
-    println(s"[STATE MACHINE] DeltaScan.planPartitions called - executing NEW state machine scan")
     val scanFileAsInputPartitionBuffer = scala.collection.mutable.ArrayBuffer[DeltaInputPartition]()
-
-    // Execute scan to get FilteredColumnarBatch results
-    println(s"[STATE MACHINE] Calling scan.execute() to get scan file metadata iterator")
-    val scanResults = scan.execute()
-    println(s"[STATE MACHINE] Got scan results iterator, starting to process batches")
-    
+    val scanFiles = scan.getScanFiles(tableEngine)
     try {
-      var batchCount = 0
-      var totalRows = 0
-      scanResults.forEachRemaining { filteredColumnarBatch =>
-        batchCount += 1
-        val batch = filteredColumnarBatch.getData()
-        val rows = batch.getRows
-        
-        var rowCount = 0
-        rows.forEachRemaining { row =>
-          // The Rust state machine returns Delta log actions with both "add" and "remove" fields
-          // We only care about rows where "add" is not null
-          val addOrdinal = batch.getSchema.indexOf("add")
-          if (addOrdinal >= 0 && !row.isNullAt(addOrdinal)) {
-            rowCount += 1
-            totalRows += 1
-            // Extract just the "add" struct from the row
-            val addStruct = row.getStruct(addOrdinal)
-            val serializedScanFileRow = JsonUtils.rowToJson(addStruct)
-            logger.info(s"serializedScanFileRow: $serializedScanFileRow")
-            val inputPartition = DeltaInputPartition(serializedScanFileRow, serializedScanState)
-            scanFileAsInputPartitionBuffer += inputPartition
-          }
-        }
-        println(s"[STATE MACHINE] Processed batch $batchCount with $rowCount rows")
+      while (scanFiles.hasNext) {
+        val scanFile = scanFiles.next()
+        val serializedScanFileRow = toRustScanFileJson(scanFile)
+        scanFileAsInputPartitionBuffer += DeltaInputPartition(serializedScanFileRow, serializedScanState)
       }
-
-      println(s"[STATE MACHINE] Scan execution complete: $batchCount batches, $totalRows total scan files")
-      println(s"[STATE MACHINE] Returning ${scanFileAsInputPartitionBuffer.length} input partitions for Spark executors")
     } finally {
-      // CRITICAL: Close the iterator to free Rust resources
-      println(s"[STATE MACHINE] Closing scan results iterator")
-      scanResults.close()
-      println(s"[STATE MACHINE] Scan results iterator closed")
+      scanFiles.close()
     }
-    
+
+    logger.info(s"Planned ${scanFileAsInputPartitionBuffer.length} input partitions from state-machine scan")
     scanFileAsInputPartitionBuffer.toArray
+  }
+
+  private def toRustScanFileJson(scanFile: OxidizedScanFile): String = {
+    val scanFileRow = new RustScanFileRow(
+      Optional.empty(),
+      scanFile.getPath(),
+      scanFile.getSize(),
+      scanFile.getTransformExpression())
+    scanFileRow.toJson()
   }
 
   /////////////////////////

@@ -4,9 +4,7 @@ import io.delta.{ExpressionUtils, SchemaUtils}
 import io.delta.kernel.{Table => KernelTable}
 import io.delta.kernel.engine.{Engine => KernelEngine}
 import io.delta.kernel.expressions.{And => KernelAnd}
-import io.delta.kernel.internal.ScanImpl
-import io.delta.engine.KernelSparkEngine
-import kernel.oxidized_java.{DefaultPlanExecutor, Snapshot => OxidizedSnapshot}
+import kernel.oxidized_java.{Table => OxidizedTable}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.connector.read.{Scan, ScanBuilder, SupportsPushDownRequiredColumns, SupportsPushDownV2Filters}
 import org.apache.spark.sql.types.StructType
@@ -19,12 +17,9 @@ class DeltaScanBuilder(kernelTable: KernelTable, tableEngine: KernelEngine)
     with SupportsPushDownV2Filters {
   import DeltaScanBuilder._
 
-  // Create executor for state machine execution
-  private val executor = new DefaultPlanExecutor(tableEngine)
-  
   // Get table path and create snapshot using state machine API
   private val tablePath = kernelTable.getPath(tableEngine)
-  private val snapshot = OxidizedSnapshot.forPath(tablePath, executor)
+  private val snapshot = OxidizedTable.forPath(tablePath).snapshot(tableEngine)
   
   private var kernelPredicate: Option[io.delta.kernel.expressions.Predicate] = Option.empty
   private var sparkSchema =
@@ -120,25 +115,17 @@ class DeltaScanBuilder(kernelTable: KernelTable, tableEngine: KernelEngine)
   }
 
   override def build(): Scan = {
-    println(s"[STATE MACHINE] DeltaScanBuilder.build() called - using NEW state machine APIs")
-    println(s"[STATE MACHINE] Table path: $tablePath")
-    println(s"[STATE MACHINE] Predicate: ${kernelPredicate.map(_.toString).getOrElse("None")}")
-    
     // Build scan using state machine API
-    val scanBuilder = snapshot.scanBuilder()
-    println(s"[STATE MACHINE] Created ScanBuilder from snapshot")
-    
+    val scanBuilder = snapshot.scan(tableEngine)
+
     // Add predicate if present
     val scan = if (kernelPredicate.isDefined) {
-      println(s"[STATE MACHINE] Adding predicate to scan")
       scanBuilder.withPredicate(kernelPredicate.get).build()
     } else {
-      println(s"[STATE MACHINE] Building scan without predicate")
       scanBuilder.build()
     }
-    
-    println(s"[STATE MACHINE] Scan built successfully, returning DeltaScan")
-    new DeltaScan(scan, snapshot, executor, sparkSchema)
+
+    new DeltaScan(scan, snapshot, tableEngine, sparkSchema)
   }
 }
 
