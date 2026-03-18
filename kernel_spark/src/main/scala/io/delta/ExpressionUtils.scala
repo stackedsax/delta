@@ -191,8 +191,22 @@ object ExpressionUtils {
       case l: SparkLiteral[Int] if l.dataType.isInstanceOf[sparktypes.IntegerType] =>
         Some(KernelLiteral.ofInt(l.value))
 
+      // Spark can encode DATE literals as day-count ints.
+      case l: SparkLiteral[Int] if l.dataType.isInstanceOf[sparktypes.DateType] =>
+        Some(KernelLiteral.ofInt(l.value))
+
       case l: SparkLiteral[Long] if l.dataType.isInstanceOf[sparktypes.LongType] =>
         Some(KernelLiteral.ofLong(l.value))
+
+      // Spark V2 predicates often encode TIMESTAMP/TIMESTAMP_NTZ as long micros.
+      case l: SparkLiteral[Long]
+          if l.dataType.isInstanceOf[sparktypes.TimestampType] ||
+            l.dataType.isInstanceOf[sparktypes.TimestampNTZType] =>
+        Some(KernelLiteral.ofLong(l.value))
+
+      // Defensive handling for alternate timestamp literal representations.
+      case l: SparkLiteral[java.sql.Timestamp] if l.dataType.isInstanceOf[sparktypes.TimestampType] =>
+        Some(KernelLiteral.ofLong(l.value.getTime * 1000L))
 
       case l: SparkLiteral[UTF8String] if l.dataType.isInstanceOf[sparktypes.StringType] =>
         Some(KernelLiteral.ofString(l.value.toString))

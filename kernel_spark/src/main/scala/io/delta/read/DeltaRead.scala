@@ -6,10 +6,13 @@ import io.delta.kernel.internal.data.ScanStateRow
 import io.delta.kernel.internal.util.{JsonUtils, Utils}
 import io.delta.kernel.utils.{CloseableIterator, FileStatus}
 import kernel.oxidized_java.{RustScanFileRow, RustScanFileState}
+import org.apache.spark.SparkEnv
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.connector.read.{InputPartition, PartitionReader, PartitionReaderFactory}
 import org.apache.spark.sql.vectorized.ColumnarBatch
+
+import java.util.Optional
 
 /** Serialized and sent from the Driver to the Executors */
 class DeltaReaderFactory extends PartitionReaderFactory {
@@ -33,8 +36,9 @@ class DeltaReaderFactory extends PartitionReaderFactory {
 
   override def supportColumnarReads(partition: InputPartition): Boolean = {
     logger.info("supportColumnarReads")
-    SparkSession.active.sparkContext.getConf
-      .getBoolean("io.delta.kernel.spark.supportColumnarReads", defaultValue = true)
+    Option(SparkEnv.get)
+      .map(_.conf.getBoolean("io.delta.kernel.spark.supportColumnarReads", defaultValue = true))
+      .getOrElse(true)
   }
 }
 
@@ -48,15 +52,14 @@ object DeltaReaderFactory {
 /** Created on Executor */
 abstract class DeltaPartitionReader[T](deltaInputPartition: DeltaInputPartition)
     extends PartitionReader[T] {
-//  //scalastyle:off
-//  println("scan row: " + deltaInputPartition.serializedScanFileRow)
-//  println("scan state: " + deltaInputPartition.serializedScanState)
-//  // scalastyle:on
-
   protected val engine = KernelSparkEngine.createOnExecutor()
 
   protected val scanFileRow: RustScanFileRow =
-    RustScanFileRow.fromJson(deltaInputPartition.serializedScanFileRow)
+    new RustScanFileRow(
+      Optional.empty(),
+      deltaInputPartition.relativePath,
+      deltaInputPartition.fileSize,
+      Optional.empty())
   protected val scanState: RustScanFileState =
     RustScanFileState.fromJson(deltaInputPartition.serializedScanState)
 

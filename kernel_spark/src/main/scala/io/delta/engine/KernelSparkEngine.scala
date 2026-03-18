@@ -8,16 +8,21 @@ import java.util
 
 // scalastyle:off deltahadoopconfiguration
 object KernelSparkEngine {
-  def createOnDriver(): Engine =
-    io.delta.kernel.defaults.engine.DefaultEngine.create(new Configuration())
-//    new KernelSparkEngine(SparkSession.active.sessionState.newHadoopConf())
+  def createOnDriver(): Engine = {
+    val hadoopConf =
+      try {
+        SparkSession.active.sessionState.newHadoopConf()
+      } catch {
+        case _: Throwable => new Configuration()
+      }
+    new KernelSparkEngine(hadoopConf, useSparkParquetHandler = true)
+  }
 
   def createOnExecutor(): Engine =
-    io.delta.kernel.defaults.engine.DefaultEngine.create(new Configuration())
-//    new KernelSparkEngine(new Configuration())
+    new KernelSparkEngine(new Configuration(), useSparkParquetHandler = false)
 }
 
-class KernelSparkEngine(hadoopConf: Configuration) extends Engine {
+class KernelSparkEngine(hadoopConf: Configuration, useSparkParquetHandler: Boolean) extends Engine {
 
   private val impl = io.delta.kernel.defaults.engine.DefaultEngine.create(hadoopConf)
 
@@ -30,7 +35,8 @@ class KernelSparkEngine(hadoopConf: Configuration) extends Engine {
 
   override def getFileSystemClient: FileSystemClient = impl.getFileSystemClient
 
-  override def getParquetHandler: ParquetHandler = kernelSparkParquetHandler
+  override def getParquetHandler: ParquetHandler =
+    if (useSparkParquetHandler) kernelSparkParquetHandler else impl.getParquetHandler
 
   override def getCommitCoordinatorClientHandler(
       name: String,

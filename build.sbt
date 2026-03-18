@@ -639,6 +639,14 @@ lazy val kernelSpark = (project in file("kernel_spark"))
       "com.fasterxml.jackson.core" % "jackson-core" % "2.15.2",
       "com.fasterxml.jackson.core" % "jackson-annotations" % "2.15.2"
     ),
+    // oxidizedKernel/lib currently carries jackson 2.17.x jars which conflict with Spark 3.5
+    // test runtime (scala module expects jackson-databind < 2.16). Filter those jars out.
+    Compile / dependencyClasspath := (Compile / dependencyClasspath).value.filterNot { cp =>
+      cp.data.getName.contains("jackson-") && cp.data.getName.contains("2.17.0")
+    },
+    Test / dependencyClasspath := (Test / dependencyClasspath).value.filterNot { cp =>
+      cp.data.getName.contains("jackson-") && cp.data.getName.contains("2.17.0")
+    },
     // Add the flag to both main and test JVM options
     javaOptions += "--enable-native-access=ALL-UNNAMED",
     Test / javaOptions ++= Seq(
@@ -672,7 +680,7 @@ lazy val kernelSpark = (project in file("kernel_spark"))
     libraryDependencies ++= Seq(
       "org.apache.spark" %% "spark-core" % "3.5.1" % "provided",
       "org.apache.spark" %% "spark-sql" % "3.5.1" % "provided",
-      "com.fasterxml.jackson.module" %% "jackson-module-scala" % "2.13.2",
+      "com.fasterxml.jackson.module" %% "jackson-module-scala" % "2.15.2",
 
       // Test deps
       "org.scalatest" %% "scalatest" % scalaTestVersion % "test",

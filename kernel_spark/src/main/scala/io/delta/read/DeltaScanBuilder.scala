@@ -3,13 +3,15 @@ package io.delta.read
 import io.delta.{ExpressionUtils, SchemaUtils}
 import io.delta.kernel.{Table => KernelTable}
 import io.delta.kernel.engine.{Engine => KernelEngine}
-import io.delta.kernel.expressions.{And => KernelAnd}
-import kernel.oxidized_java.{Table => OxidizedTable}
+import io.delta.kernel.expressions.{And => KernelAnd, Predicate => KernelPredicate}
+import kernel.oxidized_java.{KernelStringSlice, ProtoPlanBridge, RustEngineBuilder, RustSnapshot, StateMachineFFI}
+import kernel.proto.SchemaProtos
 import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.connector.read.{Scan, ScanBuilder, SupportsPushDownRequiredColumns, SupportsPushDownV2Filters}
 import org.apache.spark.sql.types.StructType
 
 import scala.collection.JavaConverters._
+import java.lang.foreign.{Arena, MemorySegment}
 
 class DeltaScanBuilder(kernelTable: KernelTable, tableEngine: KernelEngine)
     extends ScanBuilder
@@ -17,18 +19,60 @@ class DeltaScanBuilder(kernelTable: KernelTable, tableEngine: KernelEngine)
     with SupportsPushDownV2Filters {
   import DeltaScanBuilder._
 
-  // Get table path and create snapshot using state machine API
-  private val tablePath = kernelTable.getPath(tableEngine)
-  private val snapshot = OxidizedTable.forPath(tablePath).snapshot(tableEngine)
+  ensureFfiLibraryPathConfigured()
+
+  private case class SnapshotState(
+      tableRoot: String,
+      version: Long,
+      schema: io.delta.kernel.types.StructType,
+      handle: MemorySegment)
+
+  // Get table path and create snapshot via Rust FFI (no Java plan executor)
+  private val tablePath = normalizeTablePath(kernelTable.getPath(tableEngine))
+  private val snapshotState = {
+    val snapshotArena = Arena.ofAuto()
+    val rustEngine = new RustEngineBuilder(snapshotArena, new KernelStringSlice(snapshotArena, tablePath)).build()
+    val rustSnapshot = new RustSnapshot(snapshotArena, rustEngine, new KernelStringSlice(snapshotArena, tablePath))
+    val detached = MemorySegment.ofAddress(rustSnapshot.segment().address())
+    val version = rustSnapshot.getVersion(tableEngine)
+    val tableRoot = rustSnapshot.tableRoot()
+    val schema = {
+      val schemaArena = Arena.ofConfined()
+      try {
+        val protoBytes = StateMachineFFI.getSnapshotSchema(detached, schemaArena)
+        try {
+          val bytes = protoBytes.toByteArray
+          if (bytes.isEmpty) {
+            throw new IllegalStateException(s"Rust snapshot returned empty schema bytes for table: $tablePath")
+          }
+          val proto = SchemaProtos.Schema.parseFrom(bytes)
+          ProtoPlanBridge.convertSchema(proto)
+        } finally {
+          StateMachineFFI.freeProtoBytes(protoBytes)
+        }
+      } finally {
+        schemaArena.close()
+      }
+    }
+    SnapshotState(tableRoot, version, schema, detached)
+  }
   
-  private var kernelPredicate: Option[io.delta.kernel.expressions.Predicate] = Option.empty
-  private var sparkSchema =
-    SchemaUtils.convertKernelSchemaToSparkSchema(snapshot.getSchema())
+  private var kernelPredicate: Option[KernelPredicate] = Option.empty
+  private var kernelLogicalSchema = {
+    val smSchema = snapshotState.schema
+    if (smSchema != null && smSchema.fields().size() > 0) {
+      smSchema
+    } else {
+      throw new IllegalStateException(
+        s"State-machine snapshot returned empty schema for table: $tablePath")
+    }
+  }
+  private var sparkSchema = SchemaUtils.convertKernelSchemaToSparkSchema(kernelLogicalSchema)
   private var pushedSparkPredicates = Array.empty[Predicate]
 
   logger.info(
     s"Constructed DeltaScanBuilder for $tablePath at read " +
-      s"version ${snapshot.getVersion()}")
+      s"version ${snapshotState.version}")
 
   /**
    * Data sources can implement this interface to push down required columns to the data source
@@ -114,21 +158,60 @@ class DeltaScanBuilder(kernelTable: KernelTable, tableEngine: KernelEngine)
     pushedSparkPredicates
   }
 
+  private[read] def withKernelPredicateForTest(predicate: KernelPredicate): DeltaScanBuilder = {
+    kernelPredicate = Option(predicate)
+    this
+  }
+
   override def build(): Scan = {
-    // Build scan using state machine API
-    val scanBuilder = snapshot.scan(tableEngine)
-
-    // Add predicate if present
-    val scan = if (kernelPredicate.isDefined) {
-      scanBuilder.withPredicate(kernelPredicate.get).build()
-    } else {
-      scanBuilder.build()
-    }
-
-    new DeltaScan(scan, snapshot, tableEngine, sparkSchema)
+    new DeltaScan(
+      tablePath,
+      snapshotState.handle,
+      kernelLogicalSchema,
+      tableEngine,
+      sparkSchema,
+      kernelPredicate
+    )
   }
 }
 
 object DeltaScanBuilder {
   private val logger = org.slf4j.LoggerFactory.getLogger(this.getClass)
+
+  private val ffiPathProperty = "delta.kernel.ffi.library.path"
+
+  private def ensureFfiLibraryPathConfigured(): Unit = {
+    if (System.getProperty(ffiPathProperty) != null) {
+      return
+    }
+
+    val candidates = Seq(
+      "oxidizedKernel/delta-kernel-rs/target/release/libdelta_kernel_ffi.dylib",
+      "oxidizedKernel/delta-kernel-rs/target/debug/libdelta_kernel_ffi.dylib",
+      "../oxidizedKernel/delta-kernel-rs/target/release/libdelta_kernel_ffi.dylib",
+      "../oxidizedKernel/delta-kernel-rs/target/debug/libdelta_kernel_ffi.dylib",
+      "delta-kernel-rs/target/release/libdelta_kernel_ffi.dylib",
+      "delta-kernel-rs/target/debug/libdelta_kernel_ffi.dylib"
+    ).map(new java.io.File(_))
+
+    candidates.find(_.exists()).foreach { path =>
+      val absolute = path.getAbsolutePath
+      System.setProperty(ffiPathProperty, absolute)
+      logger.info(s"Configured $ffiPathProperty=$absolute")
+    }
+  }
+
+  private def normalizeTablePath(raw: String): String = {
+    try {
+      val uri = new java.net.URI(raw)
+      if (uri.getScheme == null) raw
+      else if (uri.getScheme.equalsIgnoreCase("file")) {
+        java.nio.file.Paths.get(uri.normalize()).toString
+      } else {
+        uri.normalize().toString
+      }
+    } catch {
+      case _: Throwable => raw
+    }
+  }
 }
