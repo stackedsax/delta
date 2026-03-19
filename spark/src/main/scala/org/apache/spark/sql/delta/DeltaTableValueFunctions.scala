@@ -29,12 +29,12 @@ import org.apache.spark.sql.delta.sources.DeltaDataSource
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.analysis.{FunctionRegistryBase, NamedRelation, TableFunctionRegistry, UnresolvedLeafNode, UnresolvedRelation}
-import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, ExpressionInfo, StringLiteral}
-import org.apache.spark.sql.catalyst.plans.logical.{LeafNode, LogicalPlan, UnaryNode}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, ExpressionInfo, Literal => CatalystLiteral, StringLiteral}
+import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, UnaryNode}
 import org.apache.spark.sql.connector.catalog.V1Table
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
-import org.apache.spark.sql.types.{IntegerType, LongType, StringType, TimestampType}
+import org.apache.spark.sql.types.{BooleanType, IntegerType, LongType, StringType, TimestampType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 /**
@@ -43,7 +43,13 @@ import org.apache.spark.sql.util.CaseInsensitiveStringMap
 object DeltaTableValueFunctions {
   val CDC_NAME_BASED = "table_changes"
   val CDC_PATH_BASED = "table_changes_by_path"
-  val supportedFnNames = Seq(CDC_NAME_BASED, CDC_PATH_BASED)
+  val READ_DATA = "read_data"
+  val READ_METADATA = "read_metadata"
+  val supportedFnNames = Seq(
+    CDC_NAME_BASED,
+    CDC_PATH_BASED,
+    READ_DATA,
+    READ_METADATA)
 
   // For use with SparkSessionExtensions
   type TableFunctionDescription =
@@ -57,6 +63,8 @@ object DeltaTableValueFunctions {
     val (info, builder) = fnName match {
       case CDC_NAME_BASED => FunctionRegistryBase.build[CDCNameBased](fnName, since = None)
       case CDC_PATH_BASED => FunctionRegistryBase.build[CDCPathBased](fnName, since = None)
+      case READ_DATA => FunctionRegistryBase.build[ReadData](fnName, since = None)
+      case READ_METADATA => FunctionRegistryBase.build[ReadMetadata](fnName, since = None)
       case _ => throw DeltaErrors.invalidTableValueFunction(fnName)
     }
     val ident = FunctionIdentifier(fnName)
@@ -188,6 +196,148 @@ case class TableChanges(
     case DataSourceV2Relation(d: DeltaTableV2, _, _, _, options) =>
       // withOptions empties the catalog table stats
       d.withOptions(options.asScala.toMap).toLogicalRelation
+    case r: NamedRelation =>
+      throw DeltaErrors.notADeltaTableException(fnName, r.name)
+    case l: LogicalRelation =>
+      val relationName = l.catalogTable.map(_.identifier.toString).getOrElse("relation")
+      throw DeltaErrors.notADeltaTableException(fnName, relationName)
+  }
+}
+
+/**
+ * Base trait for `read_data` and `read_metadata` table value functions.
+ * Both accept `(table_or_path, version)` where version is optional.
+ * `read_metadata` also accepts an optional third boolean argument `stats` to include/exclude the
+ * stats column from the output relation.
+ */
+trait ReadStatementBase extends DeltaTableValueFunction {
+  protected def isMetadataRead: Boolean
+
+  if (functionArgs.isEmpty) {
+    throw new DeltaAnalysisException(
+      errorClass = "INCORRECT_NUMBER_OF_ARGUMENTS",
+      messageParameters = Array(
+        "not enough args",
+        fnName,
+        "1",
+        "2"))
+  }
+  if (functionArgs.size > 3) {
+    throw new DeltaAnalysisException(
+      errorClass = "INCORRECT_NUMBER_OF_ARGUMENTS",
+      messageParameters = Array(
+        "too many args",
+        fnName,
+        "1",
+        "3"))
+  }
+
+  protected def getStringLiteral(e: Expression, whatFor: String): String = e match {
+    case StringLiteral(value) => value
+    case o =>
+      throw DeltaErrors.unsupportedExpression(whatFor, o.dataType, Seq("StringType literal"))
+  }
+
+  protected def getVersionOption(expr: Expression): String = {
+    val evaluated = DeltaTableValueFunctionsShims.evaluateTimeOption(expr)
+    expr.dataType match {
+      case _: IntegerType | LongType => evaluated
+      case _ =>
+        throw DeltaErrors.unsupportedExpression(
+          "version option",
+          expr.dataType,
+          Seq("IntegerType", "LongType"))
+    }
+  }
+
+  protected def tableOptions: Map[String, String] = {
+    functionArgs.drop(1).headOption match {
+      case Some(versionExpr) => Map("versionAsOf" -> getVersionOption(versionExpr))
+      case None => Map.empty
+    }
+  }
+
+  protected def includeStats: Boolean = {
+    functionArgs.drop(2).headOption match {
+      case None => true
+      case Some(CatalystLiteral(v: java.lang.Boolean, _)) => v.booleanValue()
+      case Some(CatalystLiteral(v: Boolean, _)) => v
+      case Some(expr) if expr.dataType.isInstanceOf[BooleanType] =>
+        DeltaTableValueFunctionsShims.evaluateTimeOption(expr).equalsIgnoreCase("true")
+      case Some(other) =>
+        throw DeltaErrors.unsupportedExpression(
+          "stats option",
+          other.dataType,
+          Seq("BooleanType literal"))
+    }
+  }
+
+  protected def unresolvedTable(spark: SparkSession, tableOrPathExpr: Expression): LogicalPlan = {
+    val tableOrPath = getStringLiteral(tableOrPathExpr, "table name or table path")
+    if (tableOrPath.contains("/") || tableOrPath.contains(":")) {
+      UnresolvedPathBasedDeltaTableRelation(
+        tableOrPath,
+        new CaseInsensitiveStringMap(tableOptions.asJava))
+    } else {
+      val identifier = spark.sessionState.sqlParser.parseMultipartIdentifier(tableOrPath)
+      UnresolvedRelation(
+        identifier,
+        new CaseInsensitiveStringMap(tableOptions.asJava),
+        isStreaming = false)
+    }
+  }
+
+  def toReadPlan(spark: SparkSession): LogicalPlan = {
+    val unresolved = unresolvedTable(spark, functionArgs.head)
+    if (isMetadataRead) {
+      ReadMetadataRelation(unresolved, fnName, includeStats)
+    } else {
+      ReadDataRelation(unresolved, fnName)
+    }
+  }
+}
+
+case class ReadData(override val functionArgs: Seq[Expression]) extends ReadStatementBase {
+  override def fnName: String = DeltaTableValueFunctions.READ_DATA
+  override protected def isMetadataRead: Boolean = false
+  def this() = this(Nil)
+}
+
+case class ReadMetadata(override val functionArgs: Seq[Expression]) extends ReadStatementBase {
+  override def fnName: String = DeltaTableValueFunctions.READ_METADATA
+  override protected def isMetadataRead: Boolean = true
+  def this() = this(Nil)
+}
+
+case class ReadDataRelation(child: LogicalPlan, fnName: String) extends UnaryNode {
+  override lazy val resolved: Boolean = false
+  override def output: Seq[Attribute] = Nil
+  override def withNewChildInternal(newChild: LogicalPlan): LogicalPlan = copy(child = newChild)
+
+  def toReadQuery: LogicalPlan = child.transformUp {
+    case DataSourceV2Relation(d: DeltaTableV2, _, _, _, options) =>
+      d.withOptions(options.asScala.toMap).toLogicalRelation
+    case r: NamedRelation =>
+      throw DeltaErrors.notADeltaTableException(fnName, r.name)
+    case l: LogicalRelation =>
+      val relationName = l.catalogTable.map(_.identifier.toString).getOrElse("relation")
+      throw DeltaErrors.notADeltaTableException(fnName, relationName)
+  }
+}
+
+case class ReadMetadataRelation(
+    child: LogicalPlan,
+    fnName: String,
+    includeStats: Boolean) extends UnaryNode {
+  override lazy val resolved: Boolean = false
+  override def output: Seq[Attribute] = Nil
+  override def withNewChildInternal(newChild: LogicalPlan): LogicalPlan = copy(child = newChild)
+
+  def toReadQuery: LogicalPlan = child.transformUp {
+    case DataSourceV2Relation(d: DeltaTableV2, _, _, _, options) =>
+      val table = d.withOptions(options.asScala.toMap)
+      val allFiles = table.initialSnapshot.allFiles.toDF()
+      if (includeStats) allFiles.logicalPlan else allFiles.drop("stats").logicalPlan
     case r: NamedRelation =>
       throw DeltaErrors.notADeltaTableException(fnName, r.name)
     case l: LogicalRelation =>

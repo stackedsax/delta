@@ -277,6 +277,13 @@ class DeltaAnalysis(session: SparkSession)
 
     case tc: TableChanges if tc.child.resolved => tc.toReadQuery
 
+    // SQL table value functions "read_data" and "read_metadata"
+    case stmt: ReadStatementBase if stmt.functionArgs.forall(_.resolved) =>
+      stmt.toReadPlan(session)
+
+    case rd: ReadDataRelation if rd.child.resolved => rd.toReadQuery
+    case rm: ReadMetadataRelation if rm.child.resolved => rm.toReadQuery
+
 
     // Here we take advantage of CreateDeltaTableCommand which takes a LogicalPlan for CTAS in order
     // to perform CLONE. We do this by passing the CloneTableCommand as the query in
