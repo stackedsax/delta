@@ -678,16 +678,16 @@ lazy val kernelSpark = (project in file("kernel_spark"))
 //    unmanagedBase := baseDirectory.value / ".." / "lib",
 
     libraryDependencies ++= Seq(
-      "org.apache.spark" %% "spark-core" % "3.5.1" % "provided",
-      "org.apache.spark" %% "spark-sql" % "3.5.1" % "provided",
+      "org.apache.spark" %% "spark-core" % defaultSparkVersion % "provided",
+      "org.apache.spark" %% "spark-sql" % defaultSparkVersion % "provided",
       "com.fasterxml.jackson.module" %% "jackson-module-scala" % "2.15.2",
 
       // Test deps
       "org.scalatest" %% "scalatest" % scalaTestVersion % "test",
-      "org.apache.spark" %% "spark-catalyst" % "3.5.1" % "test" classifier "tests",
-      "org.apache.spark" %% "spark-core" % "3.5.1" % "test" classifier "tests",
-      "org.apache.spark" %% "spark-sql" % "3.5.1" % "test" classifier "tests",
-      "org.apache.spark" %% "spark-hive" % "3.5.1" % "test" classifier "tests"
+      "org.apache.spark" %% "spark-catalyst" % defaultSparkVersion % "test" classifier "tests",
+      "org.apache.spark" %% "spark-core" % defaultSparkVersion % "test" classifier "tests",
+      "org.apache.spark" %% "spark-sql" % defaultSparkVersion % "test" classifier "tests",
+      "org.apache.spark" %% "spark-hive" % defaultSparkVersion % "test" classifier "tests"
     )
   )
 
