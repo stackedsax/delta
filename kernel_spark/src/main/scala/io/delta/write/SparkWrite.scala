@@ -134,7 +134,7 @@ private class SparkBatchWrite(
     if (readScan.isDefined) {
       removeFileRows = readScan.get.planInputPartitions().map { partition =>
         val scanFileRow = JsonUtils.rowFromJson(
-          partition.asInstanceOf[DeltaInputPartition].serializedScanFileRow,
+          partition.asInstanceOf[DeltaInputPartition].serializedScanState,
           InternalScanFileUtils.SCAN_FILE_SCHEMA)
 
         val addRow = InternalScanFileUtils.getAddFileEntry(scanFileRow)

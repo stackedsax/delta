@@ -4,8 +4,7 @@ import io.delta.{ExpressionUtils, SchemaUtils}
 import io.delta.kernel.{Table => KernelTable}
 import io.delta.kernel.engine.{Engine => KernelEngine}
 import io.delta.kernel.expressions.{And => KernelAnd, Predicate => KernelPredicate}
-import kernel.oxidized_java.{KernelStringSlice, ProtoPlanBridge, RustEngineBuilder, RustSnapshot, StateMachineFFI}
-import kernel.proto.SchemaProtos
+import kernel.oxidized_java.{KernelStringSlice, RustEngineBuilder, RustSnapshot}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.connector.read.{Scan, ScanBuilder, SupportsPushDownRequiredColumns, SupportsPushDownV2Filters}
 import org.apache.spark.sql.types.StructType
@@ -36,24 +35,8 @@ class DeltaScanBuilder(kernelTable: KernelTable, tableEngine: KernelEngine)
     val detached = MemorySegment.ofAddress(rustSnapshot.segment().address())
     val version = rustSnapshot.getVersion(tableEngine)
     val tableRoot = rustSnapshot.tableRoot()
-    val schema = {
-      val schemaArena = Arena.ofConfined()
-      try {
-        val protoBytes = StateMachineFFI.getSnapshotSchema(detached, schemaArena)
-        try {
-          val bytes = protoBytes.toByteArray
-          if (bytes.isEmpty) {
-            throw new IllegalStateException(s"Rust snapshot returned empty schema bytes for table: $tablePath")
-          }
-          val proto = SchemaProtos.Schema.parseFrom(bytes)
-          ProtoPlanBridge.convertSchema(proto)
-        } finally {
-          StateMachineFFI.freeProtoBytes(protoBytes)
-        }
-      } finally {
-        schemaArena.close()
-      }
-    }
+    // Get schema via Java Kernel API (RustSnapshot.getSchema returns null)
+    val schema = kernelTable.getLatestSnapshot(tableEngine).getSchema(tableEngine)
     SnapshotState(tableRoot, version, schema, detached)
   }
   

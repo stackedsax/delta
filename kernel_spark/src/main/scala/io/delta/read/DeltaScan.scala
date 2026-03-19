@@ -220,62 +220,16 @@ class DeltaScan(
   }
 
   private def mergePartitionedFilterStates(plan: kernel.proto.PlanProtos.DeclarativePlanNode): Unit = {
-    val statePtrs = mutable.ArrayBuffer.empty[Long]
-
-    def visit(node: kernel.proto.PlanProtos.DeclarativePlanNode): Unit = {
-      node.getNodeCase match {
-        case kernel.proto.PlanProtos.DeclarativePlanNode.NodeCase.FILTER_BY_KDF =>
-          statePtrs += node.getFilterByKdf.getNode.getStatePtr
-          visit(node.getFilterByKdf.getChild)
-        case kernel.proto.PlanProtos.DeclarativePlanNode.NodeCase.CONSUME_BY_KDF =>
-          visit(node.getConsumeByKdf.getChild)
-        case kernel.proto.PlanProtos.DeclarativePlanNode.NodeCase.FILTER_BY_EXPRESSION =>
-          visit(node.getFilterByExpression.getChild)
-        case kernel.proto.PlanProtos.DeclarativePlanNode.NodeCase.SELECT =>
-          visit(node.getSelect.getChild)
-        case kernel.proto.PlanProtos.DeclarativePlanNode.NodeCase.PARSE_JSON =>
-          visit(node.getParseJson.getChild)
-        case kernel.proto.PlanProtos.DeclarativePlanNode.NodeCase.FIRST_NON_NULL =>
-          visit(node.getFirstNonNull.getChild)
-        case kernel.proto.PlanProtos.DeclarativePlanNode.NodeCase.SINK =>
-          visit(node.getSink.getChild)
-        case _ =>
-      }
-    }
-
-    visit(plan)
-
-    statePtrs.distinct.foreach { templateStatePtr =>
-      if (
-        templateStatePtr != 0L &&
-        KdfFFI.filterDistributionMode(templateStatePtr) == KdfFFI.FILTER_KDF_DIST_HASH_BY_PATH
-      ) {
-        val partitionStates = SparkDeclarativePlanExecutor
-          .drainPartitionFilterStates(templateStatePtr)
-          .map(_._2)
-        if (partitionStates.nonEmpty) {
-          val arena = Arena.ofConfined()
-          try {
-            val tempPtrs = partitionStates.map { bytes =>
-              val tDeserializeStart = System.nanoTime()
-              val ptr =
-              KdfFFI.deserializeFilter(KdfFFI.FILTER_KDF_KIND_ADD_REMOVE_DEDUP, bytes, arena)
-              Delta2PerfStats.addKdfDeserializeNs(System.nanoTime() - tDeserializeStart)
-              ptr
-            }.toArray
-            try {
-              val tMergeStart = System.nanoTime()
-              KdfFFI.mergeAddRemoveFiltersInto(templateStatePtr, tempPtrs, arena)
-              Delta2PerfStats.addKdfMergeNs(System.nanoTime() - tMergeStart)
-            } finally {
-              tempPtrs.foreach(KdfFFI.freeFilter)
-            }
-          } finally {
-            arena.close()
-          }
-        }
-      }
-    }
+    // NOTE: Partition filter state merging APIs (filterDistributionMode, deserializeFilter,
+    // mergeAddRemoveFiltersInto) have been removed from KdfFFI. Since we now default to
+    // single-partition execution in withFilterKdfExecutionInvariants, there are no
+    // partitioned states to merge. This method is now a no-op but kept for future
+    // re-enablement when parallel distribution FFI support is restored.
+    //
+    // When parallel distribution is available again, this method should:
+    // 1. Visit all FilterByKDF nodes in the plan to collect state pointers
+    // 2. Check if each state supports hash-by-path distribution
+    // 3. Drain partition filter states and merge them into the template state
   }
 
   /////////////////////////
