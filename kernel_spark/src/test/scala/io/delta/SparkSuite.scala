@@ -1,24 +1,14 @@
 package io.delta
 
-import io.delta.sql.DeltaSparkSessionExtension
 import org.apache.spark.SparkConf
-import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
+import org.apache.spark.sql.internal.SQLConf
 
 import java.util.UUID
-import org.apache.spark.sql.{QueryTest, Row}
-import org.apache.spark.sql.functions.{concat, _}
+import org.apache.spark.sql.QueryTest
+import org.apache.spark.sql.functions._
 import org.apache.spark.sql.test.SharedSparkSession
 
-object SparkSuite {
-  val logger = org.slf4j.LoggerFactory.getLogger(this.getClass)
-}
-
-/**
- * On devbox: export JAVA_HOME=/usr/lib/jvm/java-1.8.0-openjdk-amd64
- */
 class SparkSuite extends QueryTest with SharedSparkSession {
-
-  import SparkSuite._
 
   override protected def sparkConf: SparkConf = {
     super.sparkConf
@@ -28,7 +18,6 @@ class SparkSuite extends QueryTest with SharedSparkSession {
 
   private def withUniqueTableId(test: String => Unit): Unit = {
     val tid = s"my_delta_catalog.table_${UUID.randomUUID().toString.substring(0, 8)}"
-    println(s"Using table id: $tid")
     test(tid)
   }
 
@@ -64,88 +53,56 @@ class SparkSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  testHelper("aaa -- create, write to, and read table by name -- simple") {
+  testHelper("create, write to, and read simple table") {
     withUniqueTableId { tid =>
       createSimpleTable(tid)
-
-      val writtenData = spark.table(tid)
-
-      writtenData.show()
-
-      assert(writtenData.count() == 50)
+      assert(spark.table(tid).count() == 50)
     }
   }
 
-  testHelper("bbb -- create, write to, and read table by name -- partitioned") {
+  testHelper("create, write to, and read partitioned table") {
     withUniqueTableId { tid =>
       createPartitionedTable(tid)
-
-      val writtenData = spark.table(tid)
-
-      writtenData.show()
-
-      assert(writtenData.count() == 50)
+      assert(spark.table(tid).count() == 50)
     }
   }
 
-  testHelper("ccc -- filter by data column on partitioned table") {
+  testHelper("filter by data column on partitioned table") {
     withUniqueTableId { tid =>
       createPartitionedTable(tid)
-
-      val filteredData = spark.table(tid).where("col1 >= 30")
-
-      filteredData.show()
-
-      assert(filteredData.count() == 20)
+      assert(spark.table(tid).where("col1 >= 30").count() == 20)
     }
   }
 
-  testHelper("ddd -- filter by partition column on partitioned table") {
+  testHelper("filter by partition column on partitioned table") {
     withUniqueTableId { tid =>
       createPartitionedTable(tid)
-
-      val filteredData = spark.table(tid).where("part1 = 0")
-
-      filteredData.show()
-
-      assert(filteredData.count() == 10)
+      assert(spark.table(tid).where("part1 = 0").count() == 10)
     }
   }
 
-  testHelper("eee -- filter by partition and data columns on partitioned table") {
+  testHelper("filter by partition and data columns on partitioned table") {
     withUniqueTableId { tid =>
       createPartitionedTable(tid)
-
-      val filteredData = spark.table(tid).where("part1 = 0 and col1 >= 30")
-
-      filteredData.show()
-
-      assert(filteredData.count() == 4)
+      assert(spark.table(tid).where("part1 = 0 and col1 >= 30").count() == 4)
     }
   }
 
-  test("fff - DML") {
+  test("DML operations: DELETE, UPDATE, MERGE") {
     withUniqueTableId { tid =>
       createPartitionedTable(tid)
-      spark.table(tid).show(100)
+      assert(spark.table(tid).count() == 50)
 
-      // ===== PERFORM DELETE =====
-
+      // DELETE
       spark.sql(s"DELETE FROM $tid WHERE col1 < 5")
-      val writtenData1 = spark.table(tid).orderBy("col1")
-      writtenData1.show(100)
-      assert(writtenData1.count() == 45)
+      assert(spark.table(tid).count() == 45)
 
-      // ===== PERFORM UPDATE =====
-
+      // UPDATE
       spark.sql(s"UPDATE $tid SET col1 = 7 where col1 = 6")
-      val writtenData2 = spark.table(tid).orderBy("col1")
-      writtenData2.show(100)
-      assert(writtenData2.where("col1 = 6").count() == 0)
-      assert(writtenData2.where("col1 = 7").count() == 2)
+      assert(spark.table(tid).where("col1 = 6").count() == 0)
+      assert(spark.table(tid).where("col1 = 7").count() == 2)
 
-      // ===== PERFORM MERGE =====
-
+      // MERGE
       val sourceDf = spark
         .range(42, 60)
         .withColumn("part1", col("id") % 5)
@@ -168,10 +125,7 @@ class SparkSuite extends QueryTest with SharedSparkSession {
            |""".stripMargin
       )
 
-      val writtenData3 = spark.table(tid).orderBy("col1")
-      writtenData2.show(100)
-      assert(writtenData3.count() == 55)
-
+      assert(spark.table(tid).count() == 55)
     }
   }
 }

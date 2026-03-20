@@ -38,27 +38,18 @@ class Delta2PerformanceBenchmarkSuite extends AnyFunSuite {
       .toSeq
       .distinct
       .sorted
+    def repoPredicate(name: String, repo: String): PredicateCase = PredicateCase(
+      name,
+      s"repository = '$repo'",
+      Some(new KernelPredicate("=", new Column("repository"), Literal.ofString(repo))))
+
     val predicates =
       if (repos.nonEmpty) {
         Seq(
-          PredicateCase(
-            "repo1_eq",
-            s"repository = '${repos.head}'",
-            Some(new KernelPredicate("=", new Column("repository"), Literal.ofString(repos.head)))),
-          PredicateCase(
-            "repo2_eq",
-            if (repos.length >= 2) s"repository = '${repos(1)}'" else s"repository = '${repos.head}'",
-            if (repos.length >= 2) Some(new KernelPredicate("=", new Column("repository"), Literal.ofString(repos(1))))
-            else Some(new KernelPredicate("=", new Column("repository"), Literal.ofString(repos.head)))),
-          PredicateCase(
-            "repo3_eq",
-            if (repos.length >= 3) s"repository = '${repos(2)}'" else s"repository = '${repos.head}'",
-            if (repos.length >= 3) Some(new KernelPredicate("=", new Column("repository"), Literal.ofString(repos(2))))
-            else Some(new KernelPredicate("=", new Column("repository"), Literal.ofString(repos.head)))),
-          PredicateCase(
-            "no_match_repo",
-            "repository = '__no_such_repo__'",
-            Some(new KernelPredicate("=", new Column("repository"), Literal.ofString("__no_such_repo__"))))
+          repoPredicate("repo1_eq", repos.head),
+          repoPredicate("repo2_eq", repos.lift(1).getOrElse(repos.head)),
+          repoPredicate("repo3_eq", repos.lift(2).getOrElse(repos.head)),
+          repoPredicate("no_match_repo", "__no_such_repo__")
         )
       } else {
         Seq(PredicateCase("all_rows", "true", None))

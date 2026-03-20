@@ -1,10 +1,10 @@
 package io.delta.read
 
 import io.delta.DeltaCatalog
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.{AnalysisException, SparkSession}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.{LongType, StringType, StructField, StructType}
 import org.scalatest.funsuite.AnyFunSuite
-
 import java.io.File
 import java.nio.file.Files
 
@@ -13,130 +13,107 @@ class SparkReadTableFunctionsSuite extends AnyFunSuite {
   private def withSparkSession[T](f: SparkSession => T): T = {
     val spark = SparkSession.builder()
       .master("local[4]")
-      .appName("spark-read-table-functions-suite")
+      .appName("spark-read-tvfs")
       .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
       .config(SQLConf.V2_SESSION_CATALOG_IMPLEMENTATION.key, classOf[DeltaCatalog].getName)
       .config("spark.sql.catalog.delta_catalog", "io.delta.DeltaCatalog")
-      .config("spark.sql.shuffle.partitions", "8")
-      .config("spark.default.parallelism", "8")
+      .config("spark.sql.shuffle.partitions", "4")
       .getOrCreate()
-    try {
-      spark.sparkContext.setLogLevel("WARN")
-      f(spark)
-    } finally {
-      spark.stop()
-    }
+    try { spark.sparkContext.setLogLevel("WARN"); f(spark) }
+    finally spark.stop()
   }
 
   private def fileUri(path: String): String = s"file://${new File(path).getAbsolutePath}"
 
+  private def tmpDeltaTable(spark: SparkSession, data: Seq[(Long, String)] = Seq((1L, "a"))): String = {
+    import spark.implicits._
+    val tmp = Files.createTempDirectory("tvfs").toFile
+    data.toDF("number", "letter").write.format("delta").save(tmp.getAbsolutePath)
+    fileUri(tmp.getAbsolutePath)
+  }
+
   private def basicAppendTableUri(): String = {
     val cwd = new File(System.getProperty("user.dir"))
-    val repoRoot = if (new File(cwd, "oxidizedKernel").exists()) cwd else cwd.getParentFile
-    val tablePath = new File(
-      repoRoot,
-      "oxidizedKernel/delta-kernel-df-executor/acceptance/tests/dat/out/reader_tests/generated/basic_append/delta")
-    fileUri(tablePath.getAbsolutePath)
+    val root = if (new File(cwd, "oxidizedKernel").exists()) cwd else cwd.getParentFile
+    fileUri(new File(root,
+      "oxidizedKernel/delta-kernel-df-executor/acceptance/tests/dat/out/reader_tests/generated/basic_append/delta"
+    ).getAbsolutePath)
   }
 
-  private def printAfterOptimizerPlans(label: String, df: org.apache.spark.sql.DataFrame): Unit = {
-    val qe = df.queryExecution
-    // Spark "after optimizer" equivalents:
-    // - optimized logical plan: Catalyst output after logical optimization
-    // - executed physical plan: physical plan after planner/optimizer (and AQE wrapper if enabled)
-    println(s"[spark-snippet] OPTIMIZED LOGICAL PLAN: $label")
-    println(qe.optimizedPlan.numberedTreeString)
-    println(s"[spark-snippet] PHYSICAL PLAN (after optimizer): $label")
-    println(qe.executedPlan.numberedTreeString)
-  }
-
-  test("Spark SQL snippets for read_metadata/read_data") {
+  test("TVF argument validation errors") {
     withSparkSession { spark =>
-      val tmp = Files.createTempDirectory("spark-read-tvfs").toFile
-      val tablePath = tmp.getAbsolutePath
-      val tableUri = fileUri(tablePath)
-
-      import spark.implicits._
-      Seq((1L, "a"), (2L, "b"), (3L, "c"), (4L, "d"))
-        .toDF("number", "letter")
-        .repartition(4)
-        .write
-        .format("delta")
-        .save(tablePath)
-
-      val metadataDf = spark.sql(
-        s"""
-           |SELECT path, size, stats, partitionValues
-           |FROM read_metadata('$tableUri', 0, true)
-           |ORDER BY path
-           |LIMIT 3
-           |""".stripMargin)
-      val metadataNoStatsDf =
-        spark.sql(s"SELECT path, size FROM read_metadata('$tableUri', 0, false) ORDER BY path LIMIT 3")
-      val dataDf =
-        spark.sql(s"SELECT letter, number FROM read_data('$tableUri', 0) WHERE number >= 2 ORDER BY number")
-
-      println(
-        "\n[spark-snippet] SQL: SELECT path, size, stats, partitionValues FROM read_metadata('<table>', 0, true) ORDER BY path LIMIT 3")
-      metadataDf.show(3, truncate = false)
-      println(
-        "\n[spark-snippet] SQL: SELECT path, size FROM read_metadata('<table>', 0, false) ORDER BY path LIMIT 3")
-      metadataNoStatsDf.show(3, truncate = false)
-      println("\n[spark-snippet] SQL: SELECT letter, number FROM read_data('<table>', 0) WHERE number >= 2 ORDER BY number")
-      dataDf.show(truncate = false)
-
-      assert(metadataDf.count() > 0, "read_metadata should return rows")
-      assert(!metadataNoStatsDf.columns.contains("stats"), "stats should be omitted when stats=false")
-      assert(dataDf.count() == 3, "read_data filtered rows should match expected count")
+      val uri = tmpDeltaTable(spark)
+      def assertArgError(sql: String): Unit = {
+        val ex = intercept[AnalysisException](spark.sql(sql).collect())
+        assert(ex.getMessage.matches("(?i).*(INCORRECT_NUMBER|Invalid number|not enough|too many|unsupported).*"),
+          s"Unexpected: ${ex.getMessage}")
+      }
+      assertArgError("SELECT * FROM read_metadata()")
+      assertArgError("SELECT * FROM read_data()")
+      assertArgError(s"SELECT * FROM read_metadata('$uri', 0, true, 'extra')")
+      assertArgError(s"SELECT * FROM read_data('$uri', 'not_a_version')")
     }
   }
 
-  test("Spark read_data works with multiple workers in data phase") {
+  test("TVF on non-Delta path throws error") {
     withSparkSession { spark =>
-      val tmp = Files.createTempDirectory("spark-read-tvfs-workers").toFile
-      val tablePath = tmp.getAbsolutePath
-      val tableUri = fileUri(tablePath)
-
       import spark.implicits._
-      spark.range(0, 200)
-        .selectExpr("id as number", "concat('v', cast(id as string)) as letter", "id % 5 as p")
-        .repartition(16)
-        .write
-        .format("delta")
-        .partitionBy("p")
-        .save(tablePath)
-
-      val expected = spark.read.format("delta").load(tablePath).count()
-      val actual = spark.sql(s"SELECT * FROM read_data('$tableUri', 0)").count()
-      assert(expected == actual, s"read_data should return all rows under multi-worker execution: expected=$expected actual=$actual")
+      val tmp = Files.createTempDirectory("tvfs-parquet").toFile
+      val subDir = new File(tmp, "data")
+      Seq((1L, "a")).toDF("n", "l").write.format("parquet").save(subDir.getAbsolutePath)
+      val uri = fileUri(subDir.getAbsolutePath)
+      def assertDeltaError(sql: String): Unit = {
+        val ex = intercept[AnalysisException](spark.sql(sql).collect())
+        assert(ex.getMessage.matches("(?i).*(Delta|_delta_log).*"), s"Unexpected: ${ex.getMessage}")
+      }
+      assertDeltaError(s"SELECT * FROM read_metadata('$uri', 0, true)")
+      assertDeltaError(s"SELECT * FROM read_data('$uri', 0)")
     }
   }
 
-  test("Spark apples-to-apples on basic_append fixture with explain plans") {
+  test("TVF on empty Delta table returns empty") {
     withSparkSession { spark =>
-      val tableUri = basicAppendTableUri()
+      val tmp = Files.createTempDirectory("tvfs-empty").toFile
+      val uri = fileUri(tmp.getAbsolutePath)
+      spark.createDataFrame(spark.sparkContext.emptyRDD[org.apache.spark.sql.Row],
+        StructType(Seq(StructField("n", LongType), StructField("l", StringType)))
+      ).write.format("delta").save(tmp.getAbsolutePath)
+      assert(spark.sql(s"SELECT * FROM read_metadata('$uri', 0, true)").count() == 0)
+      assert(spark.sql(s"SELECT * FROM read_data('$uri', 0)").count() == 0)
+    }
+  }
 
-      val metadataSql =
-        s"SELECT path, size, stats, partitionValues FROM read_metadata('$tableUri', 1, true) ORDER BY path LIMIT 3"
-      val dataSql =
-        s"SELECT letter, number FROM read_data('$tableUri', 1) WHERE number >= 2 ORDER BY number"
+  test("read_metadata and read_data basic functionality") {
+    withSparkSession { spark =>
+      import spark.implicits._
+      val tmp = Files.createTempDirectory("tvfs").toFile
+      val uri = fileUri(tmp.getAbsolutePath)
+      Seq((1L, "a"), (2L, "b"), (3L, "c"), (4L, "d")).toDF("number", "letter")
+        .repartition(4).write.format("delta").save(tmp.getAbsolutePath)
 
-      val metadataDf = spark.sql(metadataSql)
-      val dataDf = spark.sql(dataSql)
+      assert(spark.sql(s"SELECT * FROM read_metadata('$uri', 0, true)").count() > 0)
+      assert(!spark.sql(s"SELECT * FROM read_metadata('$uri', 0, false)").columns.contains("stats"))
+      assert(spark.sql(s"SELECT * FROM read_data('$uri', 0) WHERE number >= 2").count() == 3)
+    }
+  }
 
-      println(s"\n[spark-apples] SQL: $metadataSql")
-      metadataDf.show(3, truncate = false)
-      printAfterOptimizerPlans("metadata", metadataDf)
-      println("[spark-apples] EXPLAIN EXTENDED metadata")
-      metadataDf.explain("extended")
+  test("read_data multi-partition correctness") {
+    withSparkSession { spark =>
+      import spark.implicits._
+      val tmp = Files.createTempDirectory("tvfs-part").toFile
+      val uri = fileUri(tmp.getAbsolutePath)
+      spark.range(0, 200).selectExpr("id as number", "'v' as letter", "id % 5 as p")
+        .repartition(16).write.format("delta").partitionBy("p").save(tmp.getAbsolutePath)
+      val expected = spark.read.format("delta").load(tmp.getAbsolutePath).count()
+      assert(spark.sql(s"SELECT * FROM read_data('$uri', 0)").count() == expected)
+    }
+  }
 
-      println(s"\n[spark-apples] SQL: $dataSql")
-      dataDf.show(truncate = false)
-      printAfterOptimizerPlans("data", dataDf)
-      println("[spark-apples] EXPLAIN EXTENDED data")
-      dataDf.explain("extended")
-
-      assert(dataDf.count() == 4, "basic_append version 1 has rows with number >= 2 equal to 4")
+  test("basic_append fixture") {
+    withSparkSession { spark =>
+      val uri = basicAppendTableUri()
+      assert(spark.sql(s"SELECT * FROM read_metadata('$uri', 1, true)").count() > 0)
+      assert(spark.sql(s"SELECT * FROM read_data('$uri', 1) WHERE number >= 2").count() == 4)
     }
   }
 }

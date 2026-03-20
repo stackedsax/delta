@@ -380,41 +380,6 @@ class DeltaScanCorrectnessTest extends QueryTest with SharedSparkSession {
     }
   }
 
-  test("debug backend-api delta2 vs delta mismatch on large commits table") {
-    val rawPath = "/Users/oussama.saoudi/pyspark_playground/test_2000_large_commits"
-    val tablePath = toFileUri(new File(rawPath))
-    val pred = "repository = 'backend-api'"
-
-    val deltaDf = spark.read.format("delta").load(tablePath).where(pred)
-    val delta2Df = spark.read.format("delta2").load(tablePath).where(pred)
-    val deltaCanonical = deltaDf.select(deltaDf.columns.sorted.map(col): _*)
-    val delta2Canonical = delta2Df.select(delta2Df.columns.sorted.map(col): _*)
-
-    val deltaFiles = deltaDf.inputFiles.toSet
-    val delta2Files = delta2Df.inputFiles.toSet
-    val onlyDelta2Files = (delta2Files -- deltaFiles).toSeq.sorted
-    val onlyDeltaFiles = (deltaFiles -- delta2Files).toSeq.sorted
-    logInfo(
-      s"[debug-backend-api] delta_files=${deltaFiles.size} delta2_files=${delta2Files.size} " +
-        s"only_delta2_files=${onlyDelta2Files.size} only_delta_files=${onlyDeltaFiles.size}")
-    if (onlyDelta2Files.nonEmpty) {
-      logInfo(s"[debug-backend-api] sample_only_delta2_file=${onlyDelta2Files.head}")
-    }
-    if (onlyDeltaFiles.nonEmpty) {
-      logInfo(s"[debug-backend-api] sample_only_delta_file=${onlyDeltaFiles.head}")
-    }
-
-    val onlyInDelta2 = delta2Canonical.exceptAll(deltaCanonical).limit(10).collect()
-    val onlyInDelta = deltaCanonical.exceptAll(delta2Canonical).limit(10).collect()
-    logInfo(s"[debug-backend-api] only_in_delta2_rows=${onlyInDelta2.length} only_in_delta_rows=${onlyInDelta.length}")
-    if (onlyInDelta2.nonEmpty) {
-      logInfo(s"[debug-backend-api] sample_only_in_delta2=${onlyInDelta2.head}")
-    }
-    if (onlyInDelta.nonEmpty) {
-      logInfo(s"[debug-backend-api] sample_only_in_delta=${onlyInDelta.head}")
-    }
-  }
-
   ignore("benchmark median and p95 planning latency with correctness proof") {
     val tablePath = fixtureTablePath("app-txn-checkpoint")
 
@@ -475,7 +440,4 @@ class DeltaScanCorrectnessTest extends QueryTest with SharedSparkSession {
           s"java_kernel_files=$javaKernelFiles")
     }
   }
-
-
 }
-

@@ -1,13 +1,12 @@
 package io.delta.read
 
-import io.delta.kernel.data.{ColumnVector, FilteredColumnarBatch}
+import io.delta.kernel.data.FilteredColumnarBatch
 import io.delta.kernel.engine.{Engine => KernelEngine}
 import io.delta.kernel.expressions.Predicate
 import io.delta.kernel.types.{StructType => KernelStructType}
 import io.delta.kernel.utils.CloseableIterator
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.connector.read.{Batch, InputPartition, PartitionReaderFactory, Scan => SparkScan}
-import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.types.{StructType => SparkStructType}
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import kernel.oxidized_java._
@@ -26,89 +25,66 @@ class DeltaScan(
     extends SparkScan
     with Batch {
   import DeltaScan._
+
   private val normalizedTableRoot: String = normalizeTableRoot(tableRoot)
 
-  // Serialize scan state for executors using RustScanFileState format
-  // Note: Predicates are used for data skipping (file-level) via the Rust scan builder,
-  // not for row-level filtering. Spark will apply row filters after reading.
-  private val serializedScanState = {
+  private val serializedScanState: String = {
     val kernelReadSchema = io.delta.SchemaUtils.convertSparkSchemaToKernelSchema(sparkReadSchema)
-    val emptyPartitionColumns = new java.util.ArrayList[String]()
-    val scanState = new kernel.oxidized_java.RustScanFileState(
-      kernelLogicalSchema, // logical schema
-      kernelReadSchema,   // readSchema (physical schema with only selected columns)
-      emptyPartitionColumns,
+    new RustScanFileState(
+      kernelLogicalSchema,
+      kernelReadSchema,
+      new java.util.ArrayList[String](),
       normalizedTableRoot
-    )
-    scanState.toJson()
+    ).toJson()
   }
 
-  /** Get the Kernel ScanFiles ColumnarBatchIter and convert to [[DeltaInputPartition]] array. */
   private lazy val planPartitions: Array[InputPartition] = {
-    val scanFileAsInputPartitionBuffer = scala.collection.mutable.ArrayBuffer[DeltaInputPartition]()
-    val scanFiles = executeScanStateMachine()
-    scanFiles.foreach { scanFile =>
-      scanFileAsInputPartitionBuffer +=
-        DeltaInputPartition(scanFile.path, scanFile.size, serializedScanState)
-    }
-
-    logger.info(s"Planned ${scanFileAsInputPartitionBuffer.length} input partitions from state-machine scan")
-    scanFileAsInputPartitionBuffer.toArray
+    executeScanStateMachine().map { scanFile =>
+      DeltaInputPartition(scanFile.path, scanFile.size, serializedScanState)
+    }.toArray
   }
 
   private def executeScanStateMachine(): Seq[PlannedScanFile] = {
     val arena = Arena.ofConfined()
     try {
-      logger.info(s"DeltaScan using normalized table root: $normalizedTableRoot")
       val rustEngine = new RustEngineBuilder(
-        arena,
-        new KernelStringSlice(arena, normalizedTableRoot)
-      ).build()
+        arena, new KernelStringSlice(arena, normalizedTableRoot)).build()
       val rustSnapshot = new RustSnapshot(arena, snapshotHandle)
-      val rustScan = new RustScan(arena, rustSnapshot, rustEngine, Optional.ofNullable(kernelPredicate.orNull))
+      val rustScan = new RustScan(
+        arena, rustSnapshot, rustEngine, Optional.ofNullable(kernelPredicate.orNull))
 
       val spark = SparkSession.getActiveSession
         .orElse(SparkSession.getDefaultSession)
-        .getOrElse(
-          SparkSession.builder()
-            .master("local[1]")
-            .appName("delta-kernel-spark-scan")
-            .getOrCreate())
-      SparkDeclarativePlanExecutor.assertSparkOnlyExecutionEnabled(spark)
+        .getOrElse(SparkSession.builder()
+          .master("local[1]")
+          .appName("delta-kernel-spark-scan")
+          .getOrCreate())
       SparkDeclarativePlanExecutor.clearAllPartitionFilterStates()
       val phaseExecutor = new SparkDeclarativePlanExecutor(spark)
       val byPath = mutable.LinkedHashMap.empty[String, PlannedScanFile]
-      val useDirectSparkDrain = spark.conf.get("spark.delta2.scan.directDrain.enabled", "false").toBoolean
+      val useDirectSparkDrain = spark.conf.get(
+        "spark.delta2.scan.directDrain.enabled", "false").toBoolean
 
       val scanDriver = StateMachineDriver.createScanDriver(rustScan.segment())
       try {
         while (!scanDriver.isTerminal) {
           val plan = scanDriver.getPlan()
-          logger.debug(s"Scan state-machine plan for $normalizedTableRoot: $plan")
           val tExecuteStart = System.nanoTime()
           val phaseDfOpt = phaseExecutor.executeToDataFrame(plan)
           Delta2PerfStats.addPhaseExecuteNs(System.nanoTime() - tExecuteStart)
+
           phaseDfOpt.foreach { phaseDf =>
-            // Materialize each phase immediately so later state transitions do not affect
-            // already-produced phase outputs, and avoid retaining all phase DFs in memory.
             val tCollectStart = System.nanoTime()
             if (useDirectSparkDrain) {
               collectFileMetadataFromDataFrame(phaseDf, byPath)
             } else {
               val results = phaseExecutor.toKernelBatches(phaseDf)
-              try {
-                collectFileMetadata(results, byPath)
-              } finally {
-                results.close()
-              }
+              try collectFileMetadata(results, byPath)
+              finally results.close()
             }
             Delta2PerfStats.addCollectMetadataNs(System.nanoTime() - tCollectStart)
           }
-          val tMergeStart = System.nanoTime()
-          mergePartitionedFilterStates(plan)
-          Delta2PerfStats.addMergeStateNs(System.nanoTime() - tMergeStart)
-          logger.info(
-            s"Scan state-machine table=$normalizedTableRoot phase=${plan.getNodeCase}")
+
           val tAdvanceStart = System.nanoTime()
           scanDriver.advance(plan)
           Delta2PerfStats.addAdvanceNs(System.nanoTime() - tAdvanceStart)
@@ -219,101 +195,37 @@ class DeltaScan(
     selectedRows
   }
 
-  private def mergePartitionedFilterStates(plan: kernel.proto.PlanProtos.DeclarativePlanNode): Unit = {
-    // NOTE: Partition filter state merging APIs (filterDistributionMode, deserializeFilter,
-    // mergeAddRemoveFiltersInto) have been removed from KdfFFI. Since we now default to
-    // single-partition execution in withFilterKdfExecutionInvariants, there are no
-    // partitioned states to merge. This method is now a no-op but kept for future
-    // re-enablement when parallel distribution FFI support is restored.
-    //
-    // When parallel distribution is available again, this method should:
-    // 1. Visit all FilterByKDF nodes in the plan to collect state pointers
-    // 2. Check if each state supports hash-by-path distribution
-    // 3. Drain partition filter states and merge them into the template state
-  }
-
-  /////////////////////////
-  // SparkScan Overrides //
-  /////////////////////////
-
-  override def readSchema(): StructType = sparkReadSchema
+  override def readSchema(): SparkStructType = sparkReadSchema
 
   override def toBatch: Batch = this
-
-  /////////////////////
-  // Batch Overrides //
-  /////////////////////
-
-  // A physical representation of a data source scan for batch queries. This interface is used to
-  // provide physical information, like how many partitions the scanned data has, and how to read
-  // records from the partitions.
-
-  /**
-   * Returns a list of input partitions. Each InputPartition represents a data split that can be
-   * processed by one Spark task. The number of input partitions returned here is the same as the
-   * number of RDD partitions this scan outputs.
-   *
-   * If the Scan supports filter pushdown, this Batch is likely configured with a filter and is
-   * responsible for creating splits for that filter, which is not a full scan.
-   *
-   * This method will be called only once during a data source scan, to launch one Spark job.
-   */
   override def planInputPartitions(): Array[InputPartition] = planPartitions
-
-  override def createReaderFactory(): PartitionReaderFactory = {
-    new DeltaReaderFactory()
-  }
+  override def createReaderFactory(): PartitionReaderFactory = new DeltaReaderFactory()
 }
 
 object DeltaScan {
   private val logger = org.slf4j.LoggerFactory.getLogger(this.getClass)
 
-  private def normalizeTableRoot(raw: String): String = {
-    try {
-      val uri = new java.net.URI(raw)
-      if (uri.getScheme == null) raw
-      else if (uri.getScheme.equalsIgnoreCase("file")) {
-        java.nio.file.Paths
-          .get(uri.normalize())
-          .toAbsolutePath
-          .normalize()
-          .toUri
-          .toString
-      } else {
-        uri.normalize().toString
-      }
-    } catch {
-      case _: Throwable => raw
-    }
-  }
-
   private case class PlannedScanFile(path: String, size: Long)
+
+  private def normalizeTableRoot(raw: String): String =
+    io.delta.PathUtils.normalizePath(raw, asUri = true)
 
   private def isSelectedRow(batch: FilteredColumnarBatch, rowId: Int): Boolean = {
     val selectionVector = batch.getSelectionVector
-    if (selectionVector.isEmpty) {
-      true
-    } else {
+    if (selectionVector.isEmpty) true
+    else {
       val selection = selectionVector.get()
       !selection.isNullAt(rowId) && selection.getBoolean(rowId)
     }
   }
 
   private def findFieldIndex(schema: KernelStructType, names: Seq[String]): Int = {
-    var idx = 0
-    while (idx < schema.length()) {
-      val candidate = schema.at(idx).getName
-      if (names.contains(candidate)) {
-        return idx
-      }
-      idx += 1
-    }
-    -1
+    (0 until schema.length()).find(i => names.contains(schema.at(i).getName)).getOrElse(-1)
   }
 
   private def findSparkFieldIndex(schema: SparkStructType, names: Seq[String]): Int = {
     val lowerNames = names.map(_.toLowerCase).toSet
-    schema.fields.indexWhere(field => lowerNames.contains(field.name.toLowerCase))
+    schema.fields.indexWhere(f => lowerNames.contains(f.name.toLowerCase))
   }
 
   private def getNullableString(row: InternalRow, idx: Int): String = {
@@ -327,9 +239,5 @@ object DeltaScan {
   }
 }
 
-///////////////////////////////////////////////////////////////////////////////////////////////////
-///////////////////////////////////////////////////////////////////////////////////////////////////
-
-/** Serialized and sent from the Driver to the Executors */
 case class DeltaInputPartition(relativePath: String, fileSize: Long, serializedScanState: String)
     extends InputPartition with Serializable

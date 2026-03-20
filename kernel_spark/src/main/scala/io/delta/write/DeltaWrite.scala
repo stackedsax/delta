@@ -52,18 +52,17 @@ class DeltaOfRowsWriterFactory extends DeltaWriterFactory {
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 
 class DeltaOfRowsWriter extends DeltaWriter[InternalRow] {
-  import DeltaOfRowsWriter._
 
   override def delete(metadata: InternalRow, id: InternalRow): Unit = {
-    logger.info(s"Scott > DeltaOfRowsWriter > delete :: metadata=$metadata, id=$id")
+    // No-op for now
   }
 
   override def update(metadata: InternalRow, id: InternalRow, row: InternalRow): Unit = {
-    logger.info(s"Scott > DeltaOfRowsWriter > update :: metadata=$metadata, id=$id, row=$row")
+    // No-op for now
   }
 
   override def insert(row: InternalRow): Unit = {
-    logger.info(s"Scott > DeltaOfRowsWriter > insert :: row=$row")
+    // No-op for now
   }
 
   override def commit(): WriterCommitMessage = {
@@ -77,8 +76,4 @@ class DeltaOfRowsWriter extends DeltaWriter[InternalRow] {
   override def close(): Unit = {
 
   }
-}
-
-object DeltaOfRowsWriter {
-  val logger = org.slf4j.LoggerFactory.getLogger(this.getClass)
 }

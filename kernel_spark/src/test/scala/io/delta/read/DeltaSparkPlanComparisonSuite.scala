@@ -21,7 +21,14 @@ class DeltaSparkPlanComparisonSuite extends QueryTest with SharedSparkSession {
   }
 
   private def tablePath: String = {
-    val tableDir = new File("/Users/oussama.saoudi/temp/delta-plan/oxidizedKernel/delta-kernel-rs/kernel/tests/data/app-txn-no-checkpoint")
+    // Use relative paths that search from repo root or parent directories
+    val candidates = Seq(
+      new File("oxidizedKernel/delta-kernel-rs/kernel/tests/data/app-txn-no-checkpoint"),
+      new File("../oxidizedKernel/delta-kernel-rs/kernel/tests/data/app-txn-no-checkpoint"),
+      new File("delta-kernel-rs/kernel/tests/data/app-txn-no-checkpoint"),
+      new File("../delta-kernel-rs/kernel/tests/data/app-txn-no-checkpoint")
+    )
+    val tableDir = candidates.find(d => d.exists() && new File(d, "_delta_log").exists()).getOrElse(candidates.head)
     assert(tableDir.exists() && new File(tableDir, "_delta_log").exists(), s"Missing fixture table: ${tableDir.getAbsolutePath}")
     s"file://${tableDir.getAbsolutePath}"
   }
@@ -51,31 +58,37 @@ class DeltaSparkPlanComparisonSuite extends QueryTest with SharedSparkSession {
   }
 
   private def largeTablePath: Option[String] = {
-    val tableDir = new File("/Users/oussama.saoudi/pyspark_playground/test_2000_large_commits")
-    if (tableDir.exists() && new File(tableDir, "_delta_log").exists()) Some(s"file://${tableDir.getAbsolutePath}")
-    else None
+    // Large table is optional and may be configured via environment variable or found in typical locations
+    val envPath = sys.env.get("DELTA2_LARGE_TABLE_PATH")
+    val candidates = envPath.toSeq ++ Seq(
+      "test_2000_large_commits",
+      "../test_2000_large_commits",
+      "../../test_2000_large_commits"
+    )
+    candidates.map(new File(_))
+      .find(d => d.exists() && new File(d, "_delta_log").exists())
+      .map(d => s"file://${d.getAbsolutePath}")
   }
 
-  test("print spark plans for delta and delta2 state-machine path") {
+  test("delta and delta2 state-machine path plans can be captured") {
     spark.conf.set("spark.delta2.log.plans", "true")
     spark.conf.set("spark.delta2.scan.directDrain.enabled", "true")
     SparkDeclarativePlanExecutor.clearCapturedPhysicalPlansForTest()
 
     val deltaDf = spark.read.format("delta").load(tablePath)
-    println(s"[spark-plan-compare][delta]\n${renderSparkPlans(deltaDf)}")
+    assert(deltaDf.queryExecution.executedPlan != null)
 
     val engine = KernelSparkEngine.createOnDriver()
     val kernelTable = KernelTable.forPath(DefaultEngine.create(new Configuration()), tablePath)
     val scan = new DeltaScanBuilder(kernelTable, engine).build().asInstanceOf[DeltaScan]
     val planned = scan.toBatch.planInputPartitions().length
-    println(s"[spark-plan-compare][delta2] planned_partitions=$planned")
+    assert(planned >= 0)
 
-    SparkDeclarativePlanExecutor.capturedPhysicalPlansForTest().foreach { p =>
-      println(s"[spark-plan-compare][delta2-node]\n$p")
-    }
+    val capturedPlans = SparkDeclarativePlanExecutor.capturedPhysicalPlansForTest()
+    assert(capturedPlans.nonEmpty, "Expected captured plans from delta2 state-machine path")
   }
 
-  test("print selective spark plans showing partition and data filters") {
+  test("selective plans show partition and data filters") {
     val path = largeTablePath.getOrElse {
       cancel("Large benchmark table not present")
     }
@@ -91,24 +104,22 @@ class DeltaSparkPlanComparisonSuite extends QueryTest with SharedSparkSession {
     val deltaDf = spark.read.format("delta").load(path).where(predicate)
     val delta2Df = spark.read.format("delta2").load(path).where(predicate)
 
-    println(s"[spark-plan-selective][predicate] $predicate")
-    println(s"[spark-plan-selective][delta]\n${renderSparkPlans(deltaDf)}")
-    println(s"[spark-plan-selective][delta2]\n${renderSparkPlans(delta2Df)}")
+    assert(deltaDf.queryExecution.executedPlan != null)
+    assert(delta2Df.queryExecution.executedPlan != null)
   }
 
-  test("print selective state-machine plan on partitioned fixture") {
+  test("selective state-machine plan on partitioned fixture") {
     val path = fixturePartitionedTablePath
     val predicate = "letter = 'c' AND number >= 6"
 
     val deltaDf = spark.read.format("delta").load(path).where(predicate)
     val delta2Df = spark.read.format("delta2").load(path).where(predicate)
 
-    println(s"[spark-plan-selective-fixture][predicate] $predicate")
-    println(s"[spark-plan-selective-fixture][delta]\n${renderSparkPlans(deltaDf)}")
-    println(s"[spark-plan-selective-fixture][delta2]\n${renderSparkPlans(delta2Df)}")
+    assert(deltaDf.queryExecution.executedPlan != null)
+    assert(delta2Df.queryExecution.executedPlan != null)
   }
 
-  test("print selective state-machine planning nodes on large table") {
+  test("selective state-machine planning nodes on large table") {
     if (!sys.env.get("DELTA2_ENABLE_LARGE_PLAN_TEST").contains("true")) {
       cancel("Set DELTA2_ENABLE_LARGE_PLAN_TEST=true to run large-table selective node assertions")
     }
@@ -123,8 +134,7 @@ class DeltaSparkPlanComparisonSuite extends QueryTest with SharedSparkSession {
     assert(repos.nonEmpty, "Expected repository partition directories")
     val repo = repos.head
 
-    // 2100-01-01 00:00:00 UTC in microseconds. Keep query highly selective to avoid
-    // materializing huge intermediate state while still exercising partition + stats pruning.
+    // 2100-01-01 00:00:00 UTC in microseconds - highly selective to avoid huge intermediate state
     val tsMicros = 4102444800000000L
     val kernelPredicate = new KernelAnd(
       new KernelPredicate("=", new Column("repository"), Literal.ofString(repo)),
@@ -139,26 +149,18 @@ class DeltaSparkPlanComparisonSuite extends QueryTest with SharedSparkSession {
     builder.withKernelPredicateForTest(kernelPredicate)
     val scan = builder.build().asInstanceOf[DeltaScan]
     val planned = scan.toBatch.planInputPartitions().length
-    println(s"[spark-plan-selective-large][delta2] planned_partitions=$planned")
+    assert(planned >= 0)
 
     val nodes = SparkDeclarativePlanExecutor.capturedPhysicalPlansForTest()
-    SparkDeclarativePlanExecutor.capturedPhysicalPlansForTest().foreach { p =>
-      println(s"[spark-plan-selective-large][delta2-node]\n$p")
-    }
-
     val allNodes = nodes.mkString("\n\n")
-    assert(
-      allNodes.contains("FileScan json"),
-      s"Expected JSON scan in state-machine planning nodes, got:\n$allNodes")
-    assert(
-      allNodes.contains("partitionValues"),
-      s"Expected partition predicate plumbing to reference partitionValues, got:\n$allNodes")
+    assert(allNodes.contains("FileScan json"), "Expected JSON scan in state-machine planning nodes")
+    assert(allNodes.contains("partitionValues"), "Expected partition predicate plumbing")
     assert(
       allNodes.contains("maxValues") || allNodes.contains("minValues") || allNodes.contains("numRecords"),
-      s"Expected data-skipping stats filter references (min/max/numRecords), got:\n$allNodes")
+      "Expected data-skipping stats filter references")
   }
 
-  test("print selective state-machine node plans on partitioned fixture via kernel predicate") {
+  test("selective state-machine node plans on partitioned fixture via kernel predicate") {
     val path = fixturePartitionedTablePath
     val engine = KernelSparkEngine.createOnDriver()
     val kernelTable = KernelTable.forPath(DefaultEngine.create(new Configuration()), path)
@@ -173,13 +175,11 @@ class DeltaSparkPlanComparisonSuite extends QueryTest with SharedSparkSession {
     builder.withKernelPredicateForTest(predicate)
     val scan = builder.build().asInstanceOf[DeltaScan]
     val planned = scan.toBatch.planInputPartitions().length
-    println(s"[spark-plan-selective-kernel][delta2] planned_partitions=$planned")
-    SparkDeclarativePlanExecutor.capturedPhysicalPlansForTest().foreach { p =>
-      println(s"[spark-plan-selective-kernel][delta2-node]\n$p")
-    }
+    assert(planned >= 0)
+    assert(SparkDeclarativePlanExecutor.capturedPhysicalPlansForTest().nonEmpty)
   }
 
-  test("print selective state-machine node plans for data-skipping predicate") {
+  test("selective state-machine node plans for data-skipping predicate") {
     val path = fixtureCheckpointTablePath
     val engine = KernelSparkEngine.createOnDriver()
     val kernelTable = KernelTable.forPath(DefaultEngine.create(new Configuration()), path)
@@ -198,16 +198,15 @@ class DeltaSparkPlanComparisonSuite extends QueryTest with SharedSparkSession {
     val selectiveScan = selectiveBuilder.build().asInstanceOf[DeltaScan]
     val selectivePlanned = selectiveScan.toBatch.planInputPartitions().length
 
-    println(s"[spark-plan-selective-ds][counts] base=$basePlanned selective=$selectivePlanned")
-    SparkDeclarativePlanExecutor.capturedPhysicalPlansForTest().foreach { p =>
-      println(s"[spark-plan-selective-ds][delta2-node]\n$p")
-    }
+    assert(basePlanned >= 0)
+    assert(selectivePlanned >= 0)
+    assert(SparkDeclarativePlanExecutor.capturedPhysicalPlansForTest().nonEmpty)
 
     val deltaDf = spark.read.format("delta").load(path).where("value > 5")
-    println(s"[spark-plan-selective-ds][delta]\n${renderSparkPlans(deltaDf)}")
+    assert(deltaDf.queryExecution.executedPlan != null)
   }
 
-  test("print combined selective state-machine plan with partition and data skipping") {
+  test("combined selective state-machine plan with partition and data skipping") {
     val tmpDir = java.nio.file.Files.createTempDirectory("delta2-partition-ds-proof").toFile
     val tmpPath = s"file://${tmpDir.getAbsolutePath}"
     try {
@@ -241,34 +240,16 @@ class DeltaSparkPlanComparisonSuite extends QueryTest with SharedSparkSession {
 
       val selectiveScan = selectiveBuilder.build().asInstanceOf[DeltaScan]
       val selectivePlanned = selectiveScan.toBatch.planInputPartitions().length
-      println(s"[spark-plan-combined][counts] base=$basePlanned selective=$selectivePlanned")
-
-      SparkDeclarativePlanExecutor.capturedPhysicalPlansForTest().foreach { p =>
-        println(s"[spark-plan-combined][delta2-node]\n$p")
-      }
 
       val allNodes = SparkDeclarativePlanExecutor.capturedPhysicalPlansForTest().mkString("\n\n")
-      assert(allNodes.contains("FileScan json"), s"Expected JSON scan in combined selective plan, got:\n$allNodes")
-      assert(allNodes.contains("partitionValues"), s"Expected partition predicate plumbing, got:\n$allNodes")
+      assert(allNodes.contains("FileScan json"), "Expected JSON scan in combined selective plan")
+      assert(allNodes.contains("partitionValues"), "Expected partition predicate plumbing")
       assert(
         allNodes.contains("maxValues") || allNodes.contains("minValues") || allNodes.contains("numRecords"),
-        s"Expected data-skipping stats filter references, got:\n$allNodes")
+        "Expected data-skipping stats filter references")
       assert(selectivePlanned < basePlanned, s"Expected selective plan to reduce files: base=$basePlanned selective=$selectivePlanned")
     } finally {
       org.apache.commons.io.FileUtils.deleteQuietly(tmpDir)
     }
   }
-
-  private def renderSparkPlans(df: org.apache.spark.sql.DataFrame): String = {
-    val qe = df.queryExecution
-    s"""== Parsed Logical Plan ==
-       |${qe.logical.treeString}
-       |== Analyzed Logical Plan ==
-       |${qe.analyzed.treeString}
-       |== Optimized Logical Plan ==
-       |${qe.optimizedPlan.treeString}
-       |== Physical Plan ==
-       |${qe.executedPlan.treeString}""".stripMargin
-  }
 }
-

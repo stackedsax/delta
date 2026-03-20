@@ -24,7 +24,6 @@ class DeltaCatalog extends TableCatalog {
   }
 
   override def initialize(name: String, options: CaseInsensitiveStringMap): Unit = {
-    logger.info(s"Scott > DeltaCatalog > initialize :: name=$name, options=$options")
     this.catalogName = name
   }
 
@@ -33,10 +32,7 @@ class DeltaCatalog extends TableCatalog {
   }
 
   override def loadTable(ident: Identifier): Table = {
-    logger.info(s"Scott > DeltaCatalog > loadTable :: ident=$ident")
-
     if (inMemoryTables.contains(ident.name())) {
-      logger.info(s"Scott > DeltaCatalog > loadTable :: ident=$ident, table exists")
       return inMemoryTables(ident.name())
     }
     val path = tableIdentifierToPath(ident)
@@ -45,7 +41,6 @@ class DeltaCatalog extends TableCatalog {
       io.delta.kernel.Table.forPath(engine, path)
     } catch {
       case _: TableNotFoundException =>
-        logger.info(s"Scott > DeltaCatalog > loadTable :: ident=$ident, table does not exist")
         throw new NoSuchTableException(ident)
     }
 
@@ -111,7 +106,6 @@ class DeltaCatalog extends TableCatalog {
   }
 
   override def tableExists(ident: Identifier): Boolean = {
-    logger.info(s"Scott > DeltaCatalog > tableExists :: ident=$ident")
     inMemoryTables.contains(ident.name())
   }
 

@@ -18,7 +18,7 @@ package org.apache.spark.sql.delta
 
 // scalastyle:off import.ordering.noEmptyLine
 import java.text.SimpleDateFormat
-import java.util.{Date, Locale}
+import java.util.Date
 
 import scala.collection.JavaConverters._
 
@@ -31,7 +31,6 @@ import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.analysis.{FunctionRegistryBase, NamedRelation, TableFunctionRegistry, UnresolvedLeafNode, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, ExpressionInfo, Literal => CatalystLiteral, StringLiteral}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, UnaryNode}
-import org.apache.spark.sql.connector.catalog.V1Table
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types.{BooleanType, IntegerType, LongType, StringType, TimestampType}
@@ -70,6 +69,19 @@ object DeltaTableValueFunctions {
     val ident = FunctionIdentifier(fnName)
     (ident, info, builder)
   }
+
+  /** Helper to extract a string literal from an expression or throw an error. */
+  private[delta] def getStringLiteral(e: Expression, whatFor: String): String = e match {
+    case StringLiteral(value) => value
+    case o =>
+      throw DeltaErrors.unsupportedExpression(whatFor, o.dataType, Seq("StringType literal"))
+  }
+
+  /**
+   * Gets the relation name for error messages from a LogicalRelation.
+   */
+  private[delta] def getRelationName(l: LogicalRelation): String =
+    l.catalogTable.map(_.identifier.toString).getOrElse("relation")
 }
 
 ///////////////////////////////////////////////////////////////////////////
@@ -140,11 +152,8 @@ trait CDCStatementBase extends DeltaTableValueFunction {
     new CaseInsensitiveStringMap(options.asJava)
   }
 
-  protected def getStringLiteral(e: Expression, whatFor: String): String = e match {
-    case StringLiteral(value) => value
-    case o =>
-      throw DeltaErrors.unsupportedExpression(whatFor, o.dataType, Seq("StringType literal"))
-  }
+  protected def getStringLiteral(e: Expression, whatFor: String): String =
+    DeltaTableValueFunctions.getStringLiteral(e, whatFor)
 
   def toTableChanges(spark: SparkSession): TableChanges =
     TableChanges(getTable(spark, functionArgs.head), fnName)
@@ -199,8 +208,8 @@ case class TableChanges(
     case r: NamedRelation =>
       throw DeltaErrors.notADeltaTableException(fnName, r.name)
     case l: LogicalRelation =>
-      val relationName = l.catalogTable.map(_.identifier.toString).getOrElse("relation")
-      throw DeltaErrors.notADeltaTableException(fnName, relationName)
+      throw DeltaErrors.notADeltaTableException(
+        fnName, DeltaTableValueFunctions.getRelationName(l))
   }
 }
 
@@ -232,11 +241,8 @@ trait ReadStatementBase extends DeltaTableValueFunction {
         "3"))
   }
 
-  protected def getStringLiteral(e: Expression, whatFor: String): String = e match {
-    case StringLiteral(value) => value
-    case o =>
-      throw DeltaErrors.unsupportedExpression(whatFor, o.dataType, Seq("StringType literal"))
-  }
+  protected def getStringLiteral(e: Expression, whatFor: String): String =
+    DeltaTableValueFunctions.getStringLiteral(e, whatFor)
 
   protected def getVersionOption(expr: Expression): String = {
     val evaluated = DeltaTableValueFunctionsShims.evaluateTimeOption(expr)
@@ -320,8 +326,8 @@ case class ReadDataRelation(child: LogicalPlan, fnName: String) extends UnaryNod
     case r: NamedRelation =>
       throw DeltaErrors.notADeltaTableException(fnName, r.name)
     case l: LogicalRelation =>
-      val relationName = l.catalogTable.map(_.identifier.toString).getOrElse("relation")
-      throw DeltaErrors.notADeltaTableException(fnName, relationName)
+      throw DeltaErrors.notADeltaTableException(
+        fnName, DeltaTableValueFunctions.getRelationName(l))
   }
 }
 
@@ -341,7 +347,7 @@ case class ReadMetadataRelation(
     case r: NamedRelation =>
       throw DeltaErrors.notADeltaTableException(fnName, r.name)
     case l: LogicalRelation =>
-      val relationName = l.catalogTable.map(_.identifier.toString).getOrElse("relation")
-      throw DeltaErrors.notADeltaTableException(fnName, relationName)
+      throw DeltaErrors.notADeltaTableException(
+        fnName, DeltaTableValueFunctions.getRelationName(l))
   }
 }

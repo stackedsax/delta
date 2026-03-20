@@ -23,10 +23,6 @@ import java.nio.file.{Files, Paths}
 import java.util.{Locale, Optional}
 import scala.collection.JavaConverters._
 
-/**
- * Compiles declarative plan nodes to Spark DataFrame operations.
- * Runtime scan data execution is performed by Spark only.
- */
 class SparkDeclarativePlanExecutor(spark: SparkSession) {
   import SparkDeclarativePlanExecutor._
   KdfSparkStrategyRegistry.ensureRegistered(spark)
@@ -53,10 +49,6 @@ class SparkDeclarativePlanExecutor(spark: SparkSession) {
     }
   }
 
-  /**
-   * Execute a phase as Spark DataFrame and return rows iff this phase produces result rows.
-   * DROP sinks are executed for side effects and return None.
-   */
   def executeToDataFrame(plan: PlanProtos.DeclarativePlanNode): Option[DataFrame] = {
     plan.getNodeCase match {
       case PlanProtos.DeclarativePlanNode.NodeCase.SINK =>
@@ -81,82 +73,6 @@ class SparkDeclarativePlanExecutor(spark: SparkSession) {
 
   def toKernelBatches(df: DataFrame): CloseableIterator[FilteredColumnarBatch] = {
     dataFrameToKernelBatches(df)
-  }
-
-  /**
-   * Spark-native fast path for scan metadata collection.
-   *
-   * Avoids round-tripping through Kernel `FilteredColumnarBatch` when the caller only
-   * needs planned file metadata (path, size) to build Spark input partitions.
-   */
-  def executeAndCollectScanFiles(
-      plan: PlanProtos.DeclarativePlanNode,
-      onFile: (String, Long) => Unit): Int = {
-    val df = plan.getNodeCase match {
-      case PlanProtos.DeclarativePlanNode.NodeCase.SINK =>
-        val childDf = compileToDataFrame(plan.getSink.getChild)
-        val nodeName = s"SINK(${plan.getSink.getChild.getNodeCase})"
-        logSparkPlan(nodeName, childDf)
-        plan.getSink.getNode.getSinkType match {
-          case PlanProtos.SinkType.DROP =>
-            childDf.queryExecution.toRdd.foreachPartition(_ => ())
-            return 0
-          case PlanProtos.SinkType.RESULTS =>
-            childDf
-          case other =>
-            throw new IllegalArgumentException(s"Unsupported sink type: $other")
-        }
-      case _ =>
-        val childDf = compileToDataFrame(plan)
-        logSparkPlan(plan.getNodeCase.toString, childDf)
-        childDf
-    }
-
-    val schema = df.schema
-    val directPathIdx =
-      try schema.fieldIndex("path")
-      catch {
-        case _: Throwable =>
-          try schema.fieldIndex("location")
-          catch { case _: Throwable => -1 }
-      }
-    val directSizeIdx = try schema.fieldIndex("size") catch { case _: Throwable => -1 }
-    val addIdx = try schema.fieldIndex("add") catch { case _: Throwable => -1 }
-    val (addPathIdx, addSizeIdx) =
-      if (addIdx >= 0) {
-        schema(addIdx).dataType match {
-          case st: org.apache.spark.sql.types.StructType =>
-            val p = try st.fieldIndex("path") catch { case _: Throwable => -1 }
-            val s = try st.fieldIndex("size") catch { case _: Throwable => -1 }
-            (p, s)
-          case _ => (-1, -1)
-        }
-      } else {
-        (-1, -1)
-      }
-
-    var selectedRows = 0
-    val tStart = System.nanoTime()
-    val rows = df.queryExecution.toRdd.collect()
-    Delta2PerfStats.addDataframeDrainNs(System.nanoTime() - tStart)
-    rows.foreach { r =>
-      if (directPathIdx >= 0 && !r.isNullAt(directPathIdx)) {
-        val path = r.getUTF8String(directPathIdx).toString
-        val size = if (directSizeIdx >= 0 && !r.isNullAt(directSizeIdx)) r.getLong(directSizeIdx) else 0L
-        onFile(path, size)
-        selectedRows += 1
-      } else if (addIdx >= 0 && !r.isNullAt(addIdx) && addPathIdx >= 0) {
-        val addStructType = schema(addIdx).dataType.asInstanceOf[org.apache.spark.sql.types.StructType]
-        val addRow = r.getStruct(addIdx, addStructType.length)
-        if (!addRow.isNullAt(addPathIdx)) {
-          val path = addRow.getUTF8String(addPathIdx).toString
-          val size = if (addSizeIdx >= 0 && !addRow.isNullAt(addSizeIdx)) addRow.getLong(addSizeIdx) else 0L
-          onFile(path, size)
-          selectedRows += 1
-        }
-      }
-    }
-    selectedRows
   }
 
   private def logSparkPlan(nodeName: String, df: DataFrame): Unit = {
@@ -275,14 +191,8 @@ class SparkDeclarativePlanExecutor(spark: SparkSession) {
   }
 
   private def withFilterKdfExecutionInvariants(df: DataFrame, statePtr: Long): DataFrame = {
-    // NOTE: Distribution mode and reverse file order APIs have been removed from KdfFFI.
-    // Default to single-partition execution with descending file order for correctness.
-    // This ensures add/remove deduplication works correctly when parallel distribution
-    // is not available via FFI.
-    val distConstrained = df.coalesce(1)
-    // Single-partition fallback: replay commit-log files newest->oldest.
     val sourceCol = "__dk_input_file"
-    distConstrained
+    df.coalesce(1)
       .withColumn(sourceCol, input_file_name())
       .orderBy(col(sourceCol).desc)
       .drop(sourceCol)
@@ -503,11 +413,6 @@ class SparkDeclarativePlanExecutor(spark: SparkSession) {
     }
   }
 
-  /**
-   * Converts DataFrame results to CloseableIterator[FilteredColumnarBatch].
-   * Streams rows from Spark in bounded chunks to avoid a full collect() materialization
-   * while preserving the same row order seen by collect()-style processing.
-   */
   private def dataFrameToKernelBatches(df: DataFrame): CloseableIterator[FilteredColumnarBatch] = {
     val kernelSchema = SchemaUtils.convertSparkSchemaToKernelSchema(df.schema)
     val chunkSize = spark.conf.get("spark.delta2.driver.batchRows", "4096").toInt
@@ -585,8 +490,6 @@ class SparkDeclarativePlanExecutor(spark: SparkSession) {
 object SparkDeclarativePlanExecutor {
   private val logger = org.slf4j.LoggerFactory.getLogger(this.getClass)
   private val capturedPhysicalPlans = new java.util.concurrent.ConcurrentLinkedQueue[String]()
-  private val partitionFilterStates =
-    new java.util.concurrent.ConcurrentHashMap[Long, java.util.concurrent.ConcurrentLinkedQueue[(Int, Array[Byte])]]()
 
   final case class FileListingRow(path: String, size: Long, modificationTime: Long)
 
@@ -611,60 +514,42 @@ object SparkDeclarativePlanExecutor {
         }
         inputSelection.setValueCount(internalRows.length)
 
+        val batchArray = org.apache.arrow.c.ArrowArray.allocateNew(ffiWrapperAllocator)
+        val batchSchema = org.apache.arrow.c.ArrowSchema.allocateNew(ffiWrapperAllocator)
+        val selectionArray = org.apache.arrow.c.ArrowArray.allocateNew(ffiWrapperAllocator)
+        val selectionSchema = org.apache.arrow.c.ArrowSchema.allocateNew(ffiWrapperAllocator)
+        val outArray = org.apache.arrow.c.ArrowArray.allocateNew(ffiWrapperAllocator)
+        val outSchema = org.apache.arrow.c.ArrowSchema.allocateNew(ffiWrapperAllocator)
         try {
-          val batchArray = org.apache.arrow.c.ArrowArray.allocateNew(ffiWrapperAllocator)
-          val batchSchema = org.apache.arrow.c.ArrowSchema.allocateNew(ffiWrapperAllocator)
-          val selectionArray = org.apache.arrow.c.ArrowArray.allocateNew(ffiWrapperAllocator)
-          val selectionSchema = org.apache.arrow.c.ArrowSchema.allocateNew(ffiWrapperAllocator)
-          val outArray = org.apache.arrow.c.ArrowArray.allocateNew(ffiWrapperAllocator)
-          val outSchema = org.apache.arrow.c.ArrowSchema.allocateNew(ffiWrapperAllocator)
+          org.apache.arrow.c.Data.exportVectorSchemaRoot(
+            arrowAllocator, arrowBatch, null, batchArray, batchSchema)
+          org.apache.arrow.c.Data.exportVector(
+            arrowAllocator, inputSelection, null, selectionArray, selectionSchema)
+          KdfFFI.applyFilter(
+            statePtr,
+            batchArray.memoryAddress(), batchSchema.memoryAddress(),
+            selectionArray.memoryAddress(), selectionSchema.memoryAddress(),
+            outArray.memoryAddress(), outSchema.memoryAddress(),
+            arena)
+
+          val outVector = org.apache.arrow.c.Data
+            .importVector(arrowAllocator, outArray, outSchema, null)
+            .asInstanceOf[BitVector]
           try {
-            org.apache.arrow.c.Data.exportVectorSchemaRoot(arrowAllocator, arrowBatch, null, batchArray, batchSchema)
-            org.apache.arrow.c.Data.exportVector(arrowAllocator, inputSelection, null, selectionArray, selectionSchema)
-            KdfFFI.applyFilter(
-              statePtr,
-              batchArray.memoryAddress(),
-              batchSchema.memoryAddress(),
-              selectionArray.memoryAddress(),
-              selectionSchema.memoryAddress(),
-              outArray.memoryAddress(),
-              outSchema.memoryAddress(),
-              arena
-            )
-            val outVector = org.apache.arrow.c.Data
-              .importVector(arrowAllocator, outArray, outSchema, null)
-              .asInstanceOf[BitVector]
-            try {
-              if (outVector.getValueCount != internalRows.length) {
-                throw new IllegalStateException(
-                  s"KDF selection vector length mismatch: expected=${internalRows.length} actual=${outVector.getValueCount}")
-              }
-              val values = Array.ofDim[Boolean](outVector.getValueCount)
-              var j = 0
-              while (j < outVector.getValueCount) {
-                values(j) = outVector.get(j) == 1
-                j += 1
-              }
-              values
-            } finally {
-              outVector.close()
+            if (outVector.getValueCount != internalRows.length) {
+              throw new IllegalStateException(
+                s"KDF selection vector length mismatch: expected=${internalRows.length} actual=${outVector.getValueCount}")
             }
+            (0 until outVector.getValueCount).map(j => outVector.get(j) == 1).toArray
           } finally {
-            try batchArray.close() catch { case _: Throwable => () }
-            try batchSchema.close() catch { case _: Throwable => () }
-            try selectionArray.close() catch { case _: Throwable => () }
-            try selectionSchema.close() catch { case _: Throwable => () }
-            try outArray.close() catch { case _: Throwable => () }
-            try outSchema.close() catch { case _: Throwable => () }
+            outVector.close()
           }
         } finally {
+          Seq(batchArray, batchSchema, selectionArray, selectionSchema, outArray, outSchema)
+            .foreach(r => try r.close() catch { case _: Throwable => () })
           arrowBatch.close()
           inputSelection.close()
         }
-      } catch {
-        case t: Throwable =>
-          logger.error(s"KDF filter execution failed for statePtr=$statePtr", t)
-          throw t
       } finally {
         try arrowAllocator.close() catch { case _: Throwable => () }
         try ffiWrapperAllocator.close() catch { case _: Throwable => () }
@@ -672,7 +557,10 @@ object SparkDeclarativePlanExecutor {
       }
     }
 
-    def applyConsume(statePtr: Long, internalRows: Array[InternalRow], kernelSchema: KernelStructType): Unit = {
+    def applyConsume(
+        statePtr: Long,
+        internalRows: Array[InternalRow],
+        kernelSchema: KernelStructType): Unit = {
       if (internalRows.isEmpty) return
       val arena = Arena.ofShared()
       val arrowAllocator = new RootAllocator()
@@ -680,28 +568,17 @@ object SparkDeclarativePlanExecutor {
       try {
         val batch = new SparkRowsArrayToKernelColumnarBatch(internalRows, kernelSchema)
         val arrowBatch = ArrowCDataConverter.toArrowVectorSchemaRoot(batch, arrowAllocator)
+        val batchArray = org.apache.arrow.c.ArrowArray.allocateNew(ffiWrapperAllocator)
+        val batchSchema = org.apache.arrow.c.ArrowSchema.allocateNew(ffiWrapperAllocator)
         try {
-          val batchArray = org.apache.arrow.c.ArrowArray.allocateNew(ffiWrapperAllocator)
-          val batchSchema = org.apache.arrow.c.ArrowSchema.allocateNew(ffiWrapperAllocator)
-          try {
-            org.apache.arrow.c.Data.exportVectorSchemaRoot(arrowAllocator, arrowBatch, null, batchArray, batchSchema)
-            KdfFFI.applyConsumer(
-              statePtr,
-              batchArray.memoryAddress(),
-              batchSchema.memoryAddress(),
-              arena
-            )
-          } finally {
-            try batchArray.close() catch { case _: Throwable => () }
-            try batchSchema.close() catch { case _: Throwable => () }
-          }
+          org.apache.arrow.c.Data.exportVectorSchemaRoot(
+            arrowAllocator, arrowBatch, null, batchArray, batchSchema)
+          KdfFFI.applyConsumer(statePtr, batchArray.memoryAddress(), batchSchema.memoryAddress(), arena)
         } finally {
+          try batchArray.close() catch { case _: Throwable => () }
+          try batchSchema.close() catch { case _: Throwable => () }
           arrowBatch.close()
         }
-      } catch {
-        case t: Throwable =>
-          logger.error(s"KDF consume execution failed for statePtr=$statePtr", t)
-          throw t
       } finally {
         try arrowAllocator.close() catch { case _: Throwable => () }
         try ffiWrapperAllocator.close() catch { case _: Throwable => () }
@@ -714,37 +591,13 @@ object SparkDeclarativePlanExecutor {
     capturedPhysicalPlans.add(s"node=$nodeName\n$physicalPlan")
   }
 
-  def clearCapturedPhysicalPlansForTest(): Unit = {
-    capturedPhysicalPlans.clear()
-  }
+  def clearCapturedPhysicalPlansForTest(): Unit = capturedPhysicalPlans.clear()
 
   def capturedPhysicalPlansForTest(): Seq[String] = {
     import scala.collection.JavaConverters._
     capturedPhysicalPlans.iterator().asScala.toSeq
   }
 
-  def recordPartitionFilterState(templateStatePtr: Long, partitionId: Int, bytes: Array[Byte]): Unit = {
-    val queue = partitionFilterStates.computeIfAbsent(
-      templateStatePtr,
-      _ => new java.util.concurrent.ConcurrentLinkedQueue[(Int, Array[Byte])]()
-    )
-    queue.add((partitionId, bytes))
-  }
-
-  def drainPartitionFilterStates(templateStatePtr: Long): Seq[(Int, Array[Byte])] = {
-    import scala.collection.JavaConverters._
-    Option(partitionFilterStates.remove(templateStatePtr))
-      .map(_.iterator().asScala.toSeq)
-      .getOrElse(Seq.empty)
-  }
-
-  def clearAllPartitionFilterStates(): Unit = {
-    partitionFilterStates.clear()
-  }
-
-  def assertSparkOnlyExecutionEnabled(spark: SparkSession): Unit = {
-    logger.info(
-      "Spark-only scan execution guard active: declarative scan nodes run through Spark DataFrame plans.")
-  }
+  def clearAllPartitionFilterStates(): Unit = {}
 }
 
